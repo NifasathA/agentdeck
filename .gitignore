@@ -1,0 +1,16 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# platformio
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# editors / os
+.vscode/
+.idea/
+.DS_Store
