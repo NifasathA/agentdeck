@@ -1,0 +1,47 @@
+{
+  "_comment": "AgentDeck Phase 0 hooks. Merge the \"hooks\" block into ~/.claude/settings.json or a project .claude/settings.json, and replace ABSOLUTE_PATH with the checkout path.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt",
+        "hooks": [
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
+        ]
+      },
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
