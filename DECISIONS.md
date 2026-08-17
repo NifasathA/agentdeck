@@ -1,0 +1,105 @@
+# Decisions & open questions
+
+Entries the human owns, or choices made that are worth knowing about. Newest first.
+
+## Open — need a human call
+
+### 1. Git identity is unset
+`gh` is authenticated as `NifasathA`, but git's own `user.name` / `user.email`
+are still empty, so commits fail outright and the repo has no commits. The name
+is settled (`NifasathA`); **the email is still needed** — the human asked for one
+other than the account address, and `gh` cannot read it without the `user` scope.
+
+*(The display and button are now verified on hardware — see `MANUAL-TEST.md`.)*
+
+## Decided
+
+### The LCD is the Phase 0 status surface (human call, 2026-08-16)
+The hardware is a **Waveshare ESP32-S3-Touch-LCD-1.54** (ST7789 240×240, CST816
+touch, 3 onboard buttons, 16MB flash / 8MB PSRAM). It has no onboard WS2812, so
+Phase 0's "one NeoPixel" was not buildable as specced. Offered the choice of
+wiring an external NeoPixel, using the LCD, or moving to a plain devkit; the
+human chose the LCD, knowingly pulling the display forward from Phase 1
+(`CLAUDE.md` §7 defers it). Recorded rather than silently absorbed.
+
+Consequences: the whole screen is filled with the state colour, so `idle` is a
+near-black fill rather than "off", and the brightness cap is enforced on the
+**backlight** via LEDC PWM. The wire protocol did not change.
+
+### Pins come from Waveshare's own examples, not from search results
+DC 45 / CS 21 / SCK 38 / MOSI 39 / RST 40 / BL 46, buttons on GPIO 0 (BOOT), 5
+and 4. Taken from `waveshareteam/ESP32-S3-Touch-LCD-1.54`
+(`04_gfx_helloworld` and `02_button_example`). Web search kept returning pins for
+the **1.47** board, which is a different layout — worth knowing if these ever
+need re-checking. Key 0 uses GPIO4; GPIO0 is left alone because it is BOOT, and
+GPIO19/20 are USB.
+
+### Arduino_GFX pinned to ~1.3.7
+1.4+ requires Arduino-ESP32 core 3.x (`esp32-hal-periman.h`), while PlatformIO's
+`espressif32` platform ships core 2.0.17. Waveshare's own examples target core
+3.2 via the pioarduino fork. Pinning the library was the smaller change than
+swapping the platform — and the `ledcSetup`/`ledcAttachPin` backlight calls are
+core-2 API, so the two go together. If we ever need core 3.x, both must move at
+once. Flagging because §9 says ask before heavyweight dependency changes.
+
+### Daemon resyncs on connect, not on `hello`
+The board enumerates as USB-Serial/JTAG, where `(bool)Serial` is permanently
+true — so the firmware cannot detect a host attaching and only ever emits
+`hello` at boot. A daemon started after the board would have shown a stale
+screen forever. `SerialLink` now takes an `on_connect` callback and the daemon
+resyncs there; `hello` is still handled for the boot case.
+
+### CDC receive buffer raised to 4KB
+Hardware testing found that an oversized line overflowed the default 256-byte
+CDC FIFO, dropping its `\n` — so the *next*, perfectly valid message was eaten
+as a continuation of the discarded one. No parser change can fix byte loss in
+the FIFO, so the buffer was raised instead. Residual limit, documented in
+`PROTOCOL.md` rather than hidden: a burst larger than 4KB still costs one
+message, then recovers. The daemon never emits lines near this size.
+
+### `hello` carries a `display` flag
+`{"t":"hello","fw":"0.1.0","display":true}` reports whether `gfx->begin()`
+succeeded, so a dead panel shows up in the daemon log instead of looking like a
+blank screen. Additive field; the protocol's compatibility rule allows it.
+
+### `idle` is dim white, not near-black
+It was originally RGB(12,12,12), which at a 30%-capped backlight was
+indistinguishable from an unpowered board — and `idle` is what shows after every
+boot and every daemon connect. §6 says "off / dim white", which suits a NeoPixel;
+on a backlit panel "off" and "broken" look identical, so dim white it is.
+
+### Flash size corrected to 16MB
+The chip reports 16MB; the `devkitc-1` default assumes 8MB, which would have
+wasted half of it. Set via `board_upload.flash_size` / `board_build.flash_size`.
+The board target stays `esp32-s3-devkitc-1` as a generic S3 — the board-specific
+parts are all pins.
+
+### ArduinoJson as a firmware dependency
+Hand-rolling a JSON scanner in C for the RX path is the kind of clever-but-fragile
+code this device can least afford. ArduinoJson v7 is small, ubiquitous and
+boring; parsing happens on ≤256-byte lines with no dynamic growth in the hot
+path. Flagging it because CLAUDE.md §9 says ask before adding dependencies — if
+you'd rather not carry it, the alternative is a fixed-key string matcher, and
+I'd want to write it with the RX fuzz cases spelled out.
+
+### `Notification` matchers wired as two groups, not one regex
+`hooks/claude/settings.sample.json` registers `permission_prompt` and
+`idle_prompt` as separate matcher groups. The docs list the valid matcher values
+but I did not verify that Notification matchers accept regex alternation, and
+this doesn't depend on it. See `hooks/VERSIONS.md`.
+
+### `PreToolUse` registered with no matcher
+Omitted rather than `"*"` — an absent matcher is the documented "all" behaviour;
+`"*"` as a literal was not verified.
+
+### Overflow sessions are tracked but dark
+With `AGENTDECK_SLOTS=1`, a second concurrent session gets no slot and drives no
+LED, but its state is still tracked, and it inherits slot 0 (with its current
+state, not `idle`) when the first session is released. That's the seam Phase 1's
+encoder scrolling plugs into. `release()` exists and is tested but is not called
+by anything yet — Phase 0 wires no `SessionEnd` hook.
+
+### `state.py` never produces `error`
+`error` is reserved for daemon/transport failures, not hook events. An unknown
+hook event leaves the state untouched rather than guessing — a renamed upstream
+event should make the deck stale, never wrong.
