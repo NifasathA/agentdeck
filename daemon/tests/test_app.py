@@ -272,7 +272,7 @@ def test_terminal_info_survives_a_later_hook_without_it(client, deck):
     assert (s.tty, s.term) == ("/dev/ttys004", "vscode")
 
 
-def test_pressing_a_tile_focuses_that_session(client, deck, monkeypatch):
+def test_long_pressing_a_tile_focuses_that_session(client, deck, monkeypatch):
     calls = []
     monkeypatch.setattr(
         "agentdeckd.app.actions.focus_async", lambda *a: calls.append(a)
@@ -281,8 +281,18 @@ def test_pressing_a_tile_focuses_that_session(client, deck, monkeypatch):
         "/claude?tty=/dev/ttys004&term=vscode",
         json={"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/x/proj"},
     )
-    deck.handle_device_message({"t": "key", "i": 0, "press": "short"})
+    deck.handle_device_message({"t": "key", "i": 0, "press": "long"})
     assert calls == [("vscode", "/dev/ttys004", "/x/proj")]
+
+
+def test_short_pressing_a_tile_opens_the_detail_screen(client, deck):
+    start(client, "alpha")
+    deck.link.sent.clear()
+    deck.handle_device_message({"t": "key", "i": 0, "press": "short"})
+    detail = deck.link.sent[-1]
+    assert detail["t"] == "detail"
+    assert detail["label"] == "alpha"
+    assert deck.detail_session == "alpha"
 
 
 def test_pressing_an_empty_tile_focuses_nothing(client, deck, monkeypatch):
@@ -290,5 +300,43 @@ def test_pressing_an_empty_tile_focuses_nothing(client, deck, monkeypatch):
     monkeypatch.setattr(
         "agentdeckd.app.actions.focus_async", lambda *a: calls.append(a)
     )
-    deck.handle_device_message({"t": "key", "i": 2, "press": "short"})
+    deck.handle_device_message({"t": "key", "i": 2, "press": "long"})
     assert calls == []
+
+
+# -- detail screen -------------------------------------------------------
+
+
+def test_detail_shows_the_last_tool_the_session_ran(client, deck):
+    client.post("/claude", json={
+        "session_id": "s1", "hook_event_name": "PreToolUse", "cwd": "/x/proj",
+        "tool_name": "Bash", "tool_input": {"command": "pytest -q"},
+    })
+    deck.link.sent.clear()
+    deck.show_detail("s1")
+    detail = deck.link.sent[-1]
+    assert detail["tool"] == "Bash"
+    assert detail["body"] == "pytest -q"
+    assert detail["actions"] == "none"  # nothing is pending, so nothing to approve
+
+
+def test_detail_for_an_unknown_session_does_nothing(deck):
+    assert deck.show_detail("ghost") is False
+    assert deck.link.sent == []
+
+
+def test_grid_updates_do_not_yank_away_the_detail_screen(client, deck):
+    start(client, "alpha", "beta")
+    deck.handle_device_message({"t": "key", "i": 0, "press": "short"})
+    deck.link.sent.clear()
+    post(client, session_id="beta", hook_event_name="Stop")  # unrelated session
+    assert deck.link.views() == []
+
+
+def test_back_returns_to_the_grid(client, deck):
+    start(client, "alpha")
+    deck.handle_device_message({"t": "key", "i": 0, "press": "short"})
+    deck.link.sent.clear()
+    deck.handle_device_message({"t": "back"})
+    assert deck.detail_session is None
+    assert deck.link.views() != []

@@ -78,6 +78,8 @@ class Session:
     cwd: Optional[str] = None
     tty: Optional[str] = None
     term: Optional[str] = None
+    last_tool: Optional[str] = None
+    last_tool_text: Optional[str] = None
 
 
 def _label_for(event: HookEvent) -> Optional[str]:
@@ -175,6 +177,9 @@ class SessionTable:
         session.state, session.reason, session.label = new_state, new_reason, new_label
         # Keep the newest terminal we were told about: a session that moves
         # window (tmux, a reattached shell) should still be focusable.
+        if event.tool:
+            session.last_tool = event.tool
+            session.last_tool_text = event.tool_text
         session.cwd = event.cwd or session.cwd
         session.tty = event.tty or session.tty
         session.term = event.term or session.term

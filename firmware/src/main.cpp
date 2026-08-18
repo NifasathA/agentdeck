@@ -95,6 +95,13 @@ static const uint8_t MAX_DOTS = 12;  // beyond this the dots stop being readable
 // wide, so a full-screen tile shows far more of the name than a quarter one.
 #define LABEL_MAX 24
 
+// Detail screen: one session filling the panel, optionally with approve/deny.
+#define DETAIL_BODY_MAX 512
+#define DETAIL_TEXT_MAX 24
+#define DETAIL_ID_MAX 12
+static const uint8_t BODY_COLS = 38;   // 6px glyphs at text size 1, with margins
+static const int16_t BUTTON_H = 46;
+
 static State slots[SLOT_COUNT];
 static uint16_t lastDrawn[SLOT_COUNT];  // last colour painted per tile
 static char labels[SLOT_COUNT][LABEL_MAX];
@@ -106,6 +113,24 @@ static uint8_t viewPage = 0;
 static uint8_t viewPages = 1;
 static uint16_t viewAttn = 0;   // bit per page: a session there needs the human
 static int8_t selectedTile = -1;  // last tapped tile, outlined so a tap is visible
+
+// Detail screen state. `detailShown` swaps the whole screen over; the daemon
+// decides when, so the device still knows nothing about sessions.
+static bool detailShown = false;
+static bool detailDirty = false;
+static char detailLabel[DETAIL_TEXT_MAX];
+static char detailTool[DETAIL_TEXT_MAX];
+static char detailCwd[BODY_COLS + 2];
+static char detailBody[DETAIL_BODY_MAX];
+static char detailId[DETAIL_ID_MAX];
+static State detailState = ST_IDLE;
+static uint8_t detailActions = 0;  // 0 none, 1 deny only, 2 approve and deny
+
+// After a decision the screen returns to the grid, which on its own reads as
+// "nothing happened". Say what was decided, on the device, immediately.
+static const uint32_t CONFIRM_MS = 1400;
+static uint32_t confirmUntil = 0;
+static bool confirmAllow = false;
 static bool layoutDirty = true;  // geometry changed -> wipe and repaint all
 static uint8_t brightnessPct = MAX_BRIGHTNESS_PCT;
 static uint32_t lastDrawAt = 0;
@@ -374,10 +399,138 @@ static void drawSelection(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t b
   gfx->drawRect(x + 2, y + 2, w - 4, h - 4, BLACK);
 }
 
+// Word-wrapped body text. Long unbroken tokens (paths, URLs) are hard-split
+// rather than allowed to run off the edge.
+static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY) {
+  char line[BODY_COLS + 1];
+  size_t len = 0;
+  for (const char *p = text; *p && y < maxY; p++) {
+    bool newline = (*p == '\n');
+    if (!newline) {
+      line[len++] = *p;
+    }
+    bool full = (len >= BODY_COLS);
+    if (newline || full || *(p + 1) == '\0') {
+      // Back up to the last space so words stay whole, if there is one.
+      size_t cut = len;
+      if (full && !newline && *(p + 1) != '\0') {
+        for (size_t i = len; i > len / 2; i--) {
+          if (line[i - 1] == ' ') { cut = i; break; }
+        }
+      }
+      char saved = line[cut];
+      line[cut] = '\0';
+      gfx->setCursor(x, y);
+      gfx->print(line);
+      y += 10;
+      line[cut] = saved;
+      // Carry over anything we backed up past.
+      size_t carry = len - cut;
+      memmove(line, line + cut, carry);
+      len = carry;
+      while (len && line[0] == ' ') { memmove(line, line + 1, --len); }
+    }
+  }
+  return y;
+}
+
+static void buttonRects(int16_t *denyX, int16_t *approveX, int16_t *y, int16_t *w, int16_t *h) {
+  *y = SCREEN_H - BUTTON_H;
+  *h = BUTTON_H - GUTTER;
+  *w = SCREEN_W / 2 - GUTTER * 2;
+  *denyX = GUTTER;
+  *approveX = SCREEN_W / 2 + GUTTER;
+}
+
+static void renderDetail() {
+  gfx->fillScreen(BLACK);
+
+  // Header carries the state colour, so the reason you are here stays visible.
+  uint16_t accent = colorFor(detailState, millis());
+  gfx->fillRect(0, 0, SCREEN_W, 26, accent);
+  gfx->setTextSize(2);
+  gfx->setTextColor(textColorFor(accent));
+  gfx->setCursor(4, 5);
+  gfx->print(detailLabel);
+
+  gfx->setTextSize(1);
+  gfx->setTextColor(gfx->color565(150, 150, 160));
+  gfx->setCursor(4, 32);
+  gfx->print(detailCwd);
+
+  if (detailTool[0]) {
+    gfx->setTextColor(gfx->color565(220, 220, 230));
+    gfx->setCursor(4, 46);
+    gfx->print(detailTool);
+  }
+
+  gfx->setTextColor(WHITE);
+  int16_t bodyBottom = detailActions ? SCREEN_H - BUTTON_H - 4 : SCREEN_H - 4;
+  drawWrapped(detailBody, 4, 60, bodyBottom);
+
+  if (!detailActions) return;
+
+  int16_t denyX, approveX, by, bw, bh;
+  buttonRects(&denyX, &approveX, &by, &bw, &bh);
+
+  gfx->fillRect(denyX, by, bw, bh, gfx->color565(180, 40, 40));
+  gfx->setTextSize(2);
+  gfx->setTextColor(WHITE);
+  gfx->setCursor(denyX + bw / 2 - 24, by + bh / 2 - 8);
+  gfx->print("DENY");
+
+  if (detailActions == 2) {
+    gfx->fillRect(approveX, by, bw, bh, gfx->color565(30, 120, 45));
+    gfx->setTextColor(WHITE);
+    gfx->setCursor(approveX + 6, by + bh / 2 - 12);
+    gfx->print("ALLOW");
+    gfx->setTextSize(1);
+    gfx->setCursor(approveX + 6, by + bh - 12);
+    gfx->print("hold 0.6s");
+  } else {
+    // Too long to read here: approving what you cannot see is the one thing
+    // this device must never make easy.
+    gfx->setTextSize(1);
+    gfx->setTextColor(gfx->color565(170, 170, 180));
+    gfx->setCursor(approveX, by + 8);
+    gfx->print("too long to");
+    gfx->setCursor(approveX, by + 20);
+    gfx->print("approve here");
+  }
+}
+
+static void renderConfirm() {
+  uint16_t bg = confirmAllow ? gfx->color565(30, 120, 45) : gfx->color565(180, 40, 40);
+  gfx->fillScreen(bg);
+  gfx->setTextSize(3);
+  gfx->setTextColor(WHITE);
+  gfx->setCursor(confirmAllow ? 42 : 54, 110);
+  gfx->print(confirmAllow ? "ALLOWED" : "DENIED");
+}
+
 static void renderDisplay() {
   uint32_t now = millis();
   if (now - lastDrawAt < REDRAW_INTERVAL_MS) return;
   lastDrawAt = now;
+
+  // The confirmation outranks everything, including the grid the daemon pushes
+  // the moment it has the decision.
+  if (confirmUntil) {
+    if (now < confirmUntil) {
+      renderConfirm();
+      return;
+    }
+    confirmUntil = 0;
+    layoutDirty = true;  // repaint whatever we were covering
+  }
+
+  if (detailShown) {
+    if (detailDirty) {
+      detailDirty = false;
+      renderDetail();
+    }
+    return;
+  }
 
   if (now - lastRxAt > LINK_STALE_MS) {
     if (!staleShown) {
@@ -442,6 +595,22 @@ static void pollKey() {
 
 // ---- touch -----------------------------------------------------------------
 
+static void sendBack() {
+  JsonDocument doc;
+  doc["t"] = "back";
+  sendLine(doc);
+}
+
+static void sendDecision(const char *decision) {
+  JsonDocument doc;
+  doc["t"] = "decision";
+  doc["d"] = decision;
+  doc["id"] = detailId;
+  sendLine(doc);
+  confirmAllow = !strcmp(decision, "allow");
+  confirmUntil = millis() + CONFIRM_MS;
+}
+
 static void sendSwipe(int8_t d) {
   JsonDocument doc;
   doc["t"] = "swipe";
@@ -499,6 +668,40 @@ static void touchBegin(int16_t x, int16_t y, uint32_t now) {
   touchStartMs = now;
 }
 
+// Which button a point is on: 1 deny, 2 approve, 0 neither.
+static uint8_t buttonAt(int16_t px, int16_t py) {
+  if (!detailActions) return 0;
+  int16_t denyX, approveX, by, bw, bh;
+  buttonRects(&denyX, &approveX, &by, &bw, &bh);
+  if (py < by || py > by + bh) return 0;
+  if (px >= denyX && px < denyX + bw) return 1;
+  if (detailActions == 2 && px >= approveX && px < approveX + bw) return 2;
+  return 0;
+}
+
+static void detailTouchEnd(int16_t dx, int16_t dy, uint32_t dt) {
+  if (abs(dx) >= SWIPE_MIN_DX && abs(dx) > abs(dy) && dt <= SWIPE_MAX_MS) {
+    sendBack();  // swipe anywhere to go back
+    return;
+  }
+  if (dt > TAP_MAX_MS || abs(dx) > TAP_MAX_MOVE || abs(dy) > TAP_MAX_MOVE) return;
+
+  uint8_t button = buttonAt(touchStartX, touchStartY);
+  if (button == 1) {
+    sendDecision("deny");
+  } else if (button == 2) {
+    // A tap is not enough to approve -- see the long-press path. Redraw so the
+    // hint is obviously the answer to what just failed to happen.
+    detailDirty = true;
+  } else if (detailActions) {
+    // A session is blocked waiting on this screen. A stray tap must not
+    // abandon it silently; swipe to leave it for the terminal instead.
+    detailDirty = true;
+  } else {
+    sendBack();  // nothing pending: tap anywhere else backs out
+  }
+}
+
 static void touchEnd(uint32_t now) {
   touching = false;
   if (touchLongSent) return;  // already reported as a long press
@@ -506,6 +709,11 @@ static void touchEnd(uint32_t now) {
   int16_t dx = touchLastX - touchStartX;
   int16_t dy = touchLastY - touchStartY;
   uint32_t dt = now - touchStartMs;
+
+  if (detailShown) {
+    detailTouchEnd(dx, dy, dt);
+    return;
+  }
 
   // Raw gesture telemetry. One line per release, so it is cheap, and it is the
   // only way to tell "threshold too tight" from "coordinates in the wrong
@@ -559,10 +767,16 @@ static void pollTouch() {
       if (!touchLongSent && (now - touchStartMs) >= LONG_PRESS_MS &&
           abs(x - touchStartX) <= TAP_MAX_MOVE && abs(y - touchStartY) <= TAP_MAX_MOVE) {
         touchLongSent = true;
-        int8_t tile = tileAt(touchStartX, touchStartY);
-        if (tile >= 0) {
-          selectTile(tile);
-          sendKey((uint8_t)tile, "long");
+        if (detailShown) {
+          // Approving needs a deliberate hold. Denying is a tap, because the
+          // risk is not symmetric: a stray touch must never be able to allow.
+          if (buttonAt(touchStartX, touchStartY) == 2) sendDecision("allow");
+        } else {
+          int8_t tile = tileAt(touchStartX, touchStartY);
+          if (tile >= 0) {
+            selectTile(tile);
+            sendKey((uint8_t)tile, "long");
+          }
         }
       }
     }
@@ -626,6 +840,11 @@ static void handleMessage(const JsonDocument &doc) {
     out["t"] = "pong";
     sendLine(out);
   } else if (!strcmp(t, "view")) {
+    // Any view push also means we are back on the grid.
+    if (detailShown) {
+      detailShown = false;
+      layoutDirty = true;
+    }
     // The daemon owns paging; we just draw what it says.
     int tiles = doc["tiles"] | 1;
     int page = doc["page"] | 0;
@@ -652,6 +871,23 @@ static void handleMessage(const JsonDocument &doc) {
       if (pageMoved) selectedTile = -1;  // the tile under your finger is a different session now
       layoutDirty = true;
     }
+  } else if (!strcmp(t, "detail")) {
+    strncpy(detailLabel, doc["label"] | "", sizeof(detailLabel) - 1);
+    detailLabel[sizeof(detailLabel) - 1] = '\0';
+    strncpy(detailTool, doc["tool"] | "", sizeof(detailTool) - 1);
+    detailTool[sizeof(detailTool) - 1] = '\0';
+    strncpy(detailCwd, doc["cwd"] | "", sizeof(detailCwd) - 1);
+    detailCwd[sizeof(detailCwd) - 1] = '\0';
+    strncpy(detailBody, doc["body"] | "", sizeof(detailBody) - 1);
+    detailBody[sizeof(detailBody) - 1] = '\0';
+    strncpy(detailId, doc["id"] | "", sizeof(detailId) - 1);
+    detailId[sizeof(detailId) - 1] = '\0';
+    const char *st = doc["state"];
+    detailState = isKnownState(st) ? parseState(st) : ST_IDLE;
+    const char *acts = doc["actions"] | "none";
+    detailActions = !strcmp(acts, "both") ? 2 : (!strcmp(acts, "deny") ? 1 : 0);
+    detailShown = true;
+    detailDirty = true;
   } else if (!strcmp(t, "whoami")) {
     // The daemon asks on connect: `hello` is otherwise only sent at boot, so a
     // daemon started later (launchd) would never learn the slot count.

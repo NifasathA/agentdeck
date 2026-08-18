@@ -54,6 +54,31 @@ their tiles as `slot` messages numbered 0..tiles-1. A tile index is a *screen
 position*, not a session identity: the same index means a different session
 after a swipe, so the daemon resolves key presses at the moment they arrive.
 
+### `detail` — one session on the whole screen
+
+```json
+{"t":"detail","label":"agentdeck","state":"waiting","tool":"Bash",
+ "cwd":"/Users/x/github_projects/agentdeck","body":"rm -rf /tmp/build-cache",
+ "actions":"both","id":"p1"}
+```
+
+| field     | meaning |
+|-----------|---------|
+| `label`   | session name, drawn in a header tinted with the state colour |
+| `state`   | as in **States**; tints the header |
+| `tool`    | the tool being run, e.g. `Bash` |
+| `cwd`     | project path |
+| `body`    | what the tool will actually do -- for Bash, the command verbatim |
+| `actions` | `none` (read-only), `deny` (too long to read in full), or `both` |
+| `id`      | pending approval id, echoed back in `decision` |
+
+`actions:"deny"` is a safety position, not a limitation: a command too long to
+fit the screen cannot be read in full, and approving what you cannot read is
+the one thing this device must never make easy. Denying it stays available,
+because denying something unread is always safe.
+
+Any `view` message returns the device to the grid.
+
 ### `cfg` — device configuration
 
 ```json
@@ -135,6 +160,26 @@ Gestures are derived from raw CST816 coordinates rather than the chip's gesture
 register, which needs a motion mask enabled and varies between variants.
 Measured on hardware: a finger tap smears 25-30px, so the tap threshold is 35px
 and anything not a swipe is treated as a tap.
+
+### `decision` — approve or deny a pending request
+
+```json
+{"t":"decision","d":"allow","id":"p1"}
+```
+
+Sent from the detail screen. **`deny` is a tap; `allow` requires a 600ms hold** --
+the risk is not symmetric, and a stray touch must never be able to approve. The
+`id` must match the pending request, so a decision cannot land on a request that
+has already timed out and moved on.
+
+### `back` — leave the detail screen
+
+```json
+{"t":"back"}
+```
+
+A swipe always backs out. A tap on empty space backs out only when nothing is
+pending: while a session is blocked, a stray tap must not silently abandon it.
 
 ### `enc` — encoder (Phase 1; documented here so the contract is stable)
 
