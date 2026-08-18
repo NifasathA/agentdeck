@@ -30,8 +30,18 @@ DEFAULT_HTTP_PORT = 8787
 DEFAULT_PAGE_SIZE = 4  # tiles per screen; the device confirms it via hello
 MAX_BRIGHTNESS = 30  # firmware clamps too; this is the daemon-side promise
 # How long a blocked session waits for a thumb before falling back to the
-# terminal prompt. Keep it under the hook's own timeout so the daemon is what
-# decides, and short enough that a frozen session is never a mystery.
+# terminal prompt.
+#
+# Three timeouts sit in a chain and MUST stay in this order:
+#
+#   daemon wait (25s)  <  hook curl (30s)  <  Claude Code hook timeout (60s)
+#
+# The daemon has to give up first. If it outlives the hook's curl, the deck
+# goes on showing ALLOW/DENY for a request nobody is listening to any more --
+# pressing ALLOW then flashes "ALLOWED" while the tool has already escalated to
+# the terminal. Raising this without raising the other two reintroduces exactly
+# that. See AGENTDECK_APPROVE_TIMEOUT in hooks/claude/approve.sh and `timeout`
+# in hooks/claude/settings.sample.json.
 DEFAULT_APPROVE_WAIT_S = 25.0
 
 

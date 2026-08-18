@@ -61,10 +61,34 @@ Full hardware checklist: `MANUAL-TEST.md`.
 | `AGENTDECK_SLOTS` | `4` | initial tile count; the device corrects it via `hello` |
 | `AGENTDECK_BRIGHTNESS` | `30` | backlight %, capped at 30 by the firmware |
 | `AGENTDECK_LOG` | `INFO` | log level |
+| `AGENTDECK_APPROVE_WAIT` | `25` | seconds a blocked session waits for a thumb on the deck |
 | `AGENTDECK_URL` | `http://127.0.0.1:8787/claude` | read by `deck.sh` |
 
 The daemon binds `127.0.0.1` only and has no auth, by design: the only caller is
 a hook script on this machine.
+
+## Approving from the deck
+
+When a session needs permission, the deck shows the project, the tool, and the
+command itself, with DENY and ALLOW. Your answer decides whether it runs.
+
+**Deny is a tap; allow needs a 600ms hold** -- the risk is not symmetric, and a
+stray touch must never approve anything. A command too long to read on the
+panel cannot be approved there at all; deny stays available, because denying
+something unread is always safe.
+
+**Nothing here can approve on your behalf.** No daemon, no deck, no answer, a
+timeout, a garbled reply -- every one of those falls back to the ordinary
+terminal prompt. Silence is never consent.
+
+Three timeouts sit in a chain and must stay in this order, or the deck will
+offer buttons for a request nobody is listening to any more:
+
+| what | where | default |
+|------|-------|---------|
+| daemon holds the request | `AGENTDECK_APPROVE_WAIT` | 25s |
+| the hook's `curl` gives up | `AGENTDECK_APPROVE_TIMEOUT` in `approve.sh` | 30s |
+| Claude Code kills the hook | `timeout` in `settings.sample.json` | 60s |
 
 ## Failure behaviour
 
