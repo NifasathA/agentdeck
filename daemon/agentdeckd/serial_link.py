@@ -27,11 +27,29 @@ class PortLike(Protocol):
     def close(self) -> None: ...
 
 
-def open_serial_port(device: str, baud: int = 115200, timeout: float = 0.5):
+ESPRESSIF_VID = 0x303A  # native USB-Serial/JTAG on the S3
+
+
+def find_device() -> str:
+    """Locate the deck by USB vendor id.
+
+    Resolved at every connect attempt rather than once at startup, so the daemon
+    survives a replug that lands on a different tty name -- which is exactly what
+    happens when it is started at login by launchd.
+    """
+    from serial.tools import list_ports  # noqa: PLC0415
+
+    for port in list_ports.comports():
+        if port.vid == ESPRESSIF_VID:
+            return port.device
+    raise OSError("no AgentDeck found on USB")
+
+
+def open_serial_port(device: Optional[str] = None, baud: int = 115200, timeout: float = 0.5):
     """Default port factory. Imported lazily so tests never touch pyserial."""
     import serial  # noqa: PLC0415 -- optional at import time on purpose
 
-    return serial.Serial(device, baud, timeout=timeout)
+    return serial.Serial(device or find_device(), baud, timeout=timeout)
 
 
 class SerialLink:
@@ -41,15 +59,18 @@ class SerialLink:
         on_message: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_connect: Optional[Callable[[], None]] = None,
         retry_delay: float = 2.0,
+        heartbeat_interval: float = 5.0,
     ) -> None:
         self._open_port = open_port
         self._on_message = on_message
         self._on_connect = on_connect
         self._retry_delay = retry_delay
+        self._heartbeat_interval = heartbeat_interval
         self._port: Optional[PortLike] = None
         self._write_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._heartbeat_thread: Optional[threading.Thread] = None
 
     # -- lifecycle -------------------------------------------------------
 
@@ -59,13 +80,30 @@ class SerialLink:
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="serial-link", daemon=True)
         self._thread.start()
+        if self._heartbeat_interval > 0:
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat, name="serial-heartbeat", daemon=True
+            )
+            self._heartbeat_thread.start()
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
         self._close_port()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
+        for attr in ("_thread", "_heartbeat_thread"):
+            thread = getattr(self, attr)
+            if thread is not None:
+                thread.join(timeout=timeout)
+                setattr(self, attr, None)
+
+    def _heartbeat(self) -> None:
+        """Ping the device on a timer so it can tell 'daemon dead' from 'quiet'.
+
+        Without this the device cannot distinguish a daemon that crashed from
+        one that simply has nothing to report, and it would sit showing stale
+        state indefinitely.
+        """
+        while not self._stop.wait(self._heartbeat_interval):
+            self.send({"t": "ping"})
 
     @property
     def connected(self) -> bool:

@@ -64,8 +64,9 @@ class Deck:
         state = session.state if session else "?"
         if update is not None:
             log.info(
-                "%s %s -> %s [slot %d] %s",
-                event.agent, event.event, state, update.i, event.session_id[:8]
+                "%s %s -> %s [slot %d] %s %s",
+                event.agent, event.event, state, update.i,
+                event.session_id[:8], update.label or "(no label)"
             )
         elif session is not None and session.slot is None:
             log.info(
@@ -161,15 +162,11 @@ def create_app(deck: Deck, start_link: bool = True) -> FastAPI:
 
 
 def build_default_deck() -> Deck:
-    device = os.environ.get("AGENTDECK_DEVICE")
+    # Unset is the normal case: the port is found by USB vendor id at every
+    # connect attempt, so a replug onto a different tty just works.
+    device = os.environ.get("AGENTDECK_DEVICE") or None
     slots = int(os.environ.get("AGENTDECK_SLOTS", DEFAULT_SLOTS))
     brightness = int(os.environ.get("AGENTDECK_BRIGHTNESS", MAX_BRIGHTNESS))
-
-    if not device:
-        raise SystemExit(
-            "AGENTDECK_DEVICE is not set. Point it at the deck's serial port, e.g.\n"
-            "  export AGENTDECK_DEVICE=/dev/tty.usbmodem101"
-        )
 
     table = SessionTable(capacity=slots)
     deck_holder: Dict[str, Deck] = {}

@@ -78,6 +78,12 @@ static bool labelDirty[SLOT_COUNT];
 static uint8_t brightnessPct = MAX_BRIGHTNESS_PCT;
 static uint32_t lastDrawAt = 0;
 
+// The daemon pings every 5s. If nothing arrives for this long it has died or
+// been unplugged, and the tiles are stale -- which must not look like calm.
+static const uint32_t LINK_STALE_MS = 30000;
+static uint32_t lastRxAt = 0;
+static bool staleShown = false;
+
 static char rxBuf[RX_BUF_SIZE];
 static size_t rxLen = 0;
 static bool rxOverflow = false;
@@ -219,10 +225,41 @@ static void drawLabel(uint8_t i, int16_t x, int16_t y, int16_t w, int16_t h, uin
   gfx->print(label);
 }
 
+// Shown when the daemon has gone silent. Deliberately unlike any state colour:
+// a dark slate field with a caption, so "nobody is driving this" reads as its
+// own condition rather than as an idle deck.
+static void renderStale() {
+  uint16_t bg = gfx->color565(20, 22, 45);
+  gfx->fillScreen(bg);
+  gfx->setTextSize(2);
+  gfx->setTextColor(gfx->color565(150, 150, 170));
+  gfx->setCursor(24, 100);
+  gfx->print("NO DAEMON");
+  gfx->setTextSize(1);
+  gfx->setCursor(60, 130);
+  gfx->print("state is stale");
+}
+
 static void renderDisplay() {
   uint32_t now = millis();
   if (now - lastDrawAt < REDRAW_INTERVAL_MS) return;
   lastDrawAt = now;
+
+  if (now - lastRxAt > LINK_STALE_MS) {
+    if (!staleShown) {
+      staleShown = true;
+      renderStale();
+    }
+    return;
+  }
+  if (staleShown) {  // link came back -- repaint every tile from scratch
+    staleShown = false;
+    gfx->fillScreen(BLACK);
+    for (uint8_t i = 0; i < SLOT_COUNT; i++) {
+      lastDrawn[i] = 0xFFFF;
+      labelDirty[i] = true;
+    }
+  }
 
   for (uint8_t i = 0; i < SLOT_COUNT; i++) {
     uint16_t color = colorFor(slots[i], now);
@@ -311,6 +348,7 @@ static void handleMessage(const JsonDocument &doc) {
 static void handleLine(char *line) {
   JsonDocument doc;
   if (deserializeJson(doc, line) != DeserializationError::Ok) return;
+  lastRxAt = millis();  // any well-formed message proves the daemon is alive
   handleMessage(doc);
 }
 

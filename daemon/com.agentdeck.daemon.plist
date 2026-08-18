@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  AgentDeck daemon, started at login and kept alive.
+
+  Install:
+    cp daemon/com.agentdeck.daemon.plist ~/Library/LaunchAgents/
+    launchctl load ~/Library/LaunchAgents/com.agentdeck.daemon.plist
+  Uninstall:
+    launchctl unload ~/Library/LaunchAgents/com.agentdeck.daemon.plist
+
+  AGENTDECK_DEVICE is deliberately not set: the daemon finds the deck by USB
+  vendor id at every connect attempt, so a replug onto a different tty is fine.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.agentdeck.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/nifasath/github_projects/agentdeck/daemon/.venv/bin/agentdeckd</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Restart if it crashes or is killed. -->
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Don't hammer the CPU if it fails at startup in a loop. -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/nifasath/github_projects/agentdeck/daemon</string>
+
+    <key>StandardOutPath</key>
+    <string>/Users/nifasath/Library/Logs/agentdeck.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/nifasath/Library/Logs/agentdeck.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>AGENTDECK_LOG</key>
+        <string>INFO</string>
+    </dict>
+</dict>
+</plist>

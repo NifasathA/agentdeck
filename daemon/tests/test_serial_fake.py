@@ -1,6 +1,7 @@
 """SerialLink driven against a loopback fake. No hardware, no pyserial."""
 
 import json
+import pytest
 import queue
 import threading
 import time
@@ -212,6 +213,75 @@ def test_on_connect_exception_does_not_kill_the_link():
         assert received.get(timeout=2) == {"t": "pong"}
     finally:
         link.stop()
+
+
+def test_heartbeat_pings_on_a_timer():
+    # The device uses this to tell "daemon died" from "daemon has nothing to say".
+    port = FakePort()
+    link = SerialLink(lambda: port, retry_delay=0.01, heartbeat_interval=0.05)
+    link.start()
+    try:
+        wait_connected(link)
+        deadline = time.monotonic() + 2
+        while len(port.written) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(port.written) >= 3
+        assert all(m == {"t": "ping"} for m in port.lines_written())
+    finally:
+        link.stop()
+
+
+def test_heartbeat_can_be_disabled():
+    port = FakePort()
+    link = SerialLink(lambda: port, retry_delay=0.01, heartbeat_interval=0)
+    link.start()
+    try:
+        wait_connected(link)
+        time.sleep(0.2)
+        assert port.written == []
+    finally:
+        link.stop()
+
+
+def test_heartbeat_survives_a_missing_device():
+    def boom():
+        raise OSError("unplugged")
+
+    link = SerialLink(boom, retry_delay=0.01, heartbeat_interval=0.02)
+    link.start()
+    try:
+        time.sleep(0.15)  # heartbeat keeps firing into the void, no exception
+        assert link.connected is False
+    finally:
+        link.stop()
+
+
+def test_find_device_matches_espressif_vid(monkeypatch):
+    from agentdeckd import serial_link
+
+    class Port:
+        def __init__(self, vid, device):
+            self.vid, self.device = vid, device
+
+    fake = [Port(0x0BDA, "/dev/cu.hub"), Port(0x303A, "/dev/cu.usbmodem1101")]
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "serial.tools.list_ports",
+        type("m", (), {"comports": staticmethod(lambda: fake)}),
+    )
+    assert serial_link.find_device() == "/dev/cu.usbmodem1101"
+
+
+def test_find_device_raises_when_absent(monkeypatch):
+    from agentdeckd import serial_link
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "serial.tools.list_ports",
+        type("m", (), {"comports": staticmethod(lambda: [])}),
+    )
+    with pytest.raises(OSError):
+        serial_link.find_device()
 
 
 def test_stop_is_idempotent_and_closes_the_port():
