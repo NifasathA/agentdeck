@@ -8,100 +8,187 @@ def ev(sid, event, source=None, cwd=None, agent="claude"):
     return HookEvent(agent=agent, session_id=sid, event=event, source=source, cwd=cwd)
 
 
-def test_first_session_takes_slot_zero():
-    t = SessionTable(capacity=1)
-    up = t.apply(ev("a", "SessionStart"))
-    assert up == SlotUpdate(i=0, agent="claude", state=WORKING, reason=None, label=None)
+def start(table, *sids):
+    for sid in sids:
+        table.apply(ev(sid, "SessionStart", cwd=f"/x/{sid}"))
 
 
-def test_label_comes_from_cwd_basename():
-    t = SessionTable(capacity=1)
-    up = t.apply(ev("a", "SessionStart", cwd="/Users/x/code/api-refactor/"))
-    assert up.label == "api-refactor"
+# -- single page ---------------------------------------------------------
 
 
-def test_label_sticks_across_later_events():
-    t = SessionTable(capacity=1)
-    t.apply(ev("a", "SessionStart", cwd="/Users/x/code/api-refactor"))
-    up = t.apply(ev("a", "Stop"))
-    assert up.state == DONE
-    assert up.label == "api-refactor"
+def test_one_session_fills_one_tile():
+    t = SessionTable()
+    assert t.apply(ev("a", "SessionStart", cwd="/x/api-refactor")) is True
+    v = t.view()
+    assert (v.tiles, v.page, v.pages) == (1, 0, 1)
+    assert v.slots == [SlotUpdate(i=0, agent="claude", state=WORKING, label="api-refactor")]
 
 
-def test_repeated_event_emits_nothing():
-    t = SessionTable(capacity=1)
+def test_empty_table_still_shows_one_idle_tile():
+    v = SessionTable().view()
+    assert (v.tiles, v.pages) == (1, 1)
+    assert v.slots == [SlotUpdate(i=0, agent="generic", state=IDLE)]
+
+
+def test_tiles_grow_with_the_session_count():
+    t = SessionTable()
+    for n, sid in enumerate(("a", "b", "c", "d"), start=1):
+        t.apply(ev(sid, "SessionStart"))
+        assert t.view().tiles == n
+
+
+def test_label_comes_from_cwd_and_sticks():
+    t = SessionTable()
+    t.apply(ev("a", "SessionStart", cwd="/Users/x/code/api-refactor/"))
+    t.apply(ev("a", "Stop"))
+    assert t.view().slots[0].label == "api-refactor"
+    assert t.view().slots[0].state == DONE
+
+
+def test_reason_travels_with_waiting_then_clears():
+    t = SessionTable()
+    start(t, "a")
+    t.apply(ev("a", "Notification", "permission_prompt"))
+    assert t.view().slots[0].reason == "permission_prompt"
     t.apply(ev("a", "PreToolUse"))
-    assert t.apply(ev("a", "PreToolUse")) is None
+    assert t.view().slots[0].reason is None
 
 
-def test_reason_travels_with_waiting_and_clears_after():
-    t = SessionTable(capacity=1)
-    t.apply(ev("a", "SessionStart"))
-    up = t.apply(ev("a", "Notification", "permission_prompt"))
-    assert (up.state, up.reason) == (WAITING, "permission_prompt")
-    up = t.apply(ev("a", "PreToolUse"))
-    assert (up.state, up.reason) == (WORKING, None)
+def test_repeated_event_needs_no_redraw():
+    t = SessionTable()
+    start(t, "a")  # SessionStart already put it in `working`
+    assert t.apply(ev("a", "PreToolUse")) is False  # still working, nothing to draw
+    assert t.apply(ev("a", "Stop")) is True         # working -> done
+    assert t.apply(ev("a", "Stop")) is False        # already done
 
 
-def test_overflow_session_is_tracked_but_emits_nothing():
-    t = SessionTable(capacity=1)
-    t.apply(ev("a", "SessionStart"))
-    assert t.apply(ev("b", "SessionStart")) is None
-    assert t.slot_of("b") is None
-    assert t.get("b").state == WORKING
+# -- paging --------------------------------------------------------------
 
 
-def test_release_promotes_the_oldest_waiting_session_with_its_state():
-    t = SessionTable(capacity=1)
-    t.apply(ev("a", "SessionStart"))
-    t.apply(ev("b", "SessionStart"))
-    t.apply(ev("b", "Notification", "idle_prompt"))
-    up = t.release("a")
-    assert up == SlotUpdate(i=0, agent="claude", state=WAITING, reason="idle_prompt", label=None)
-    assert t.slot_of("b") == 0
+def test_five_sessions_make_two_pages():
+    t = SessionTable(page_size=4)
+    start(t, "a", "b", "c", "d", "e")
+    assert t.pages == 2
+    v = t.view()
+    assert (v.tiles, v.page) == (4, 0)
+    assert [s.label for s in v.slots] == ["a", "b", "c", "d"]
 
 
-def test_release_with_no_successor_blanks_the_slot():
-    t = SessionTable(capacity=1)
-    t.apply(ev("a", "SessionStart"))
-    assert t.release("a") == SlotUpdate(i=0, agent="claude", state=IDLE)
-    assert t.get("a") is None
+def test_second_page_holds_the_remainder():
+    t = SessionTable(page_size=4)
+    start(t, "a", "b", "c", "d", "e")
+    t.turn_page(1)
+    v = t.view()
+    assert (v.tiles, v.page, v.pages) == (1, 1, 2)
+    assert [s.label for s in v.slots] == ["e"]
+
+
+def test_swipe_wraps_both_ways():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    assert t.turn_page(1) is True and t.page == 1
+    assert t.turn_page(1) is True and t.page == 0   # wrapped forward
+    assert t.turn_page(-1) is True and t.page == 1  # wrapped backward
+
+
+def test_swipe_is_a_no_op_with_a_single_page():
+    t = SessionTable()
+    start(t, "a", "b")
+    assert t.turn_page(1) is False
+    assert t.page == 0
+
+
+def test_set_page_clamps_instead_of_raising():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    t.set_page(99)
+    assert t.page == 1
+    t.set_page(-5)
+    assert t.page == 0
+
+
+def test_page_count_grows_and_shrinks_with_sessions():
+    t = SessionTable(page_size=4)
+    start(t, *"abcd")
+    assert t.pages == 1
+    start(t, "e")
+    assert t.pages == 2
+    t.release("e")
+    assert t.pages == 1
+
+
+def test_releasing_the_last_session_on_a_page_pulls_you_back():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    t.turn_page(1)
+    assert t.page == 1
+    t.release("e")  # that page no longer exists
+    assert t.page == 0
+    assert t.view().tiles == 4
+
+
+def test_offscreen_state_change_needs_no_redraw():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")  # "e" is on page 2, we are on page 1
+    assert t.apply(ev("e", "Notification", "permission_prompt")) is False
+
+
+def test_visible_state_change_needs_a_redraw():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    assert t.apply(ev("a", "Notification", "permission_prompt")) is True
+
+
+def test_a_new_session_always_redraws_even_if_offscreen():
+    # It changes the page count, so the dots must be redrawn.
+    t = SessionTable(page_size=4)
+    start(t, *"abcd")
+    assert t.apply(ev("e", "SessionStart")) is True
 
 
 def test_release_of_unknown_session_is_a_no_op():
-    assert SessionTable().release("nope") is None
+    assert SessionTable().release("nope") is False
 
 
-def test_multi_slot_assignment_fills_lowest_free_index():
-    t = SessionTable(capacity=3)
-    for sid in ("a", "b", "c"):
-        t.apply(ev(sid, "SessionStart"))
-    assert [t.slot_of(s) for s in ("a", "b", "c")] == [0, 1, 2]
-    t.release("b")
-    t.apply(ev("d", "SessionStart"))
-    assert t.slot_of("d") == 1
+def test_session_at_tile_maps_screen_position_to_session():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    assert t.session_at_tile(0).session_id == "a"
+    assert t.session_at_tile(3).session_id == "d"
+    assert t.session_at_tile(4) is None  # only 4 tiles per page
+    t.turn_page(1)
+    assert t.session_at_tile(0).session_id == "e"
+    assert t.session_at_tile(1) is None  # page 2 has one tile
 
 
-def test_snapshot_covers_every_slot_including_empty_ones():
-    t = SessionTable(capacity=3)
-    t.apply(ev("a", "SessionStart", cwd="/tmp/proj"))
-    snap = t.snapshot()
-    assert len(snap) == 3
-    assert snap[0] == SlotUpdate(i=0, agent="claude", state=WORKING, reason=None, label="proj")
-    assert snap[1] == SlotUpdate(i=1, agent="generic", state=IDLE)
+def test_page_size_change_reflows():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    assert t.set_page_size(2) is True
+    assert t.pages == 3
+    assert [s.label for s in t.view().slots] == ["a", "b"]
+    assert t.set_page_size(2) is False  # no change
 
 
-def test_wire_shape_matches_protocol():
-    assert SlotUpdate(i=0, agent="claude", state=WORKING, label="x").to_wire() == {
-        "t": "slot",
-        "i": 0,
-        "agent": "claude",
-        "state": "working",
-        "reason": None,
-        "label": "x",
+def test_page_size_must_be_positive():
+    with pytest.raises(ValueError):
+        SessionTable(page_size=0)
+    with pytest.raises(ValueError):
+        SessionTable().set_page_size(0)
+
+
+def test_view_wire_shapes():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    assert t.view().to_wire() == {"t": "view", "tiles": 4, "page": 0, "pages": 2}
+    assert t.view().slots[0].to_wire() == {
+        "t": "slot", "i": 0, "agent": "claude", "state": WORKING,
+        "reason": None, "label": "a",
     }
 
 
-def test_capacity_must_be_positive():
-    with pytest.raises(ValueError):
-        SessionTable(capacity=0)
+def test_tiles_are_indexed_by_screen_position_not_session():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    t.turn_page(1)
+    assert t.view().slots[0].i == 0  # "e" is the first tile on page 2

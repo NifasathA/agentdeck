@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8787
-DEFAULT_SLOTS = 4  # 2x2 grid of tiles on the 240x240 panel
+DEFAULT_PAGE_SIZE = 4  # tiles per screen; the device confirms it via hello
 MAX_BRIGHTNESS = 30  # firmware clamps too; this is the daemon-side promise
 
 
@@ -38,49 +38,50 @@ class Deck:
         self.brightness = min(brightness, MAX_BRIGHTNESS)
         self._lock = threading.Lock()
 
-    def handle_hook(self, event: HookEvent) -> Optional[dict]:
+    def handle_hook(self, event: HookEvent) -> None:
         if event.event == "SessionEnd":
-            # Free the tile, and hand it to whichever session has been waiting
-            # for one. Without this a slot is held forever by a dead session.
             with self._lock:
-                update = self.table.release(event.session_id)
-            if update is None:
-                log.debug("%s SessionEnd (no slot held) %s", event.agent, event.session_id[:8])
-                return None
-            log.info(
-                "%s SessionEnd -> slot %d now %s %s",
-                event.agent, update.i, update.state, event.session_id[:8]
-            )
-            wire = update.to_wire()
-            self.link.send(wire)
-            return wire
+                changed = self.table.release(event.session_id)
+                sessions, pages = len(self.table), self.table.pages
+            if changed:
+                log.info(
+                    "%s SessionEnd %s -- %d session(s), %d page(s)",
+                    event.agent, event.session_id[:8], sessions, pages
+                )
+                self.push_view()
+            return
 
         with self._lock:
-            update = self.table.apply(event)
+            changed = self.table.apply(event)
             session = self.table.get(event.session_id)
-        # Log every hook, including the ones that change nothing. Without this a
-        # session that never reaches the deck is indistinguishable from a hook
-        # that never fired, which is exactly the case that needs debugging.
+            pages, page = self.table.pages, self.table.page
+            visible = self.table.session_at_tile
+            on_screen = any(
+                visible(i) is session for i in range(self.table.page_size)
+            )
+        # Log every hook, including ones that change nothing: a session that
+        # never reaches the screen must not look like a hook that never fired.
         state = session.state if session else "?"
-        if update is not None:
-            log.info(
-                "%s %s -> %s [slot %d] %s %s",
-                event.agent, event.event, state, update.i,
-                event.session_id[:8], update.label or "(no label)"
-            )
-        elif session is not None and session.slot is None:
-            log.info(
-                "%s %s -> %s [NO SLOT: %d in use] %s",
-                event.agent, event.event, state, self.table.capacity, event.session_id[:8]
-            )
-        else:
-            log.debug("%s %s -> %s (no change) %s", event.agent, event.event, state,
-                      event.session_id[:8])
-        if update is None:
-            return None
-        wire = update.to_wire()
-        self.link.send(wire)
-        return wire
+        where = f"page {page + 1}/{pages}" if on_screen else f"OFFSCREEN (page 1..{pages})"
+        log.info(
+            "%s %s -> %s [%s] %s %s",
+            event.agent, event.event, state, where,
+            event.session_id[:8], (session.label if session else None) or "(no label)"
+        )
+        if changed:
+            self.push_view()
+
+    def push_view(self) -> None:
+        """Send the whole screen: layout first, then every visible tile.
+
+        Cheap enough (at most 5 short lines) that diffing would be false
+        economy, and the device skips redraws whose colour did not change.
+        """
+        with self._lock:
+            view = self.table.view()
+        self.link.send(view.to_wire())
+        for slot in view.slots:
+            self.link.send(slot.to_wire())
 
     def on_connect(self) -> None:
         """Called once per link establishment.
@@ -93,12 +94,9 @@ class Deck:
         self.resync()
 
     def resync(self) -> None:
-        """Push config and every slot. Safe to call repeatedly."""
+        """Push config and the whole screen. Safe to call repeatedly."""
         self.link.send({"t": "cfg", "brightness": self.brightness})
-        with self._lock:
-            snapshot = self.table.snapshot()
-        for update in snapshot:
-            self.link.send(update.to_wire())
+        self.push_view()
 
     def handle_device_message(self, message: Dict[str, Any]) -> None:
         kind = message.get("t")
@@ -115,13 +113,35 @@ class Deck:
             slots = message.get("slots")
             if isinstance(slots, int) and slots >= 1:
                 with self._lock:
-                    changed = self.table.set_capacity(slots)
+                    changed = self.table.set_page_size(slots)
                 if changed:
-                    log.info("capacity now %d to match the device", slots)
+                    log.info("page size now %d to match the device", slots)
             self.resync()
+        elif kind == "swipe":
+            delta = message.get("d")
+            if delta not in (1, -1):
+                log.debug("bad swipe: %s", message)
+                return
+            with self._lock:
+                changed = self.table.turn_page(delta)
+                page, pages = self.table.page + 1, self.table.pages
+            log.info("swipe %+d -> page %d/%d", delta, page, pages)
+            if changed:
+                self.push_view()
         elif kind == "key":
-            # Phase 0: keys are observed only. Focus/act lands in Phase 1.
-            log.info("key %s %s", message.get("i"), message.get("press"))
+            # Tiles are screen positions, so resolve to the session now: the
+            # same tile means a different session after a swipe.
+            tile = message.get("i")
+            with self._lock:
+                session = self.table.session_at_tile(tile) if isinstance(tile, int) else None
+            if session is None:
+                log.info("key %s %s -- empty tile", tile, message.get("press"))
+                return
+            # Acting on the session lands in Phase 1 (focus the terminal).
+            log.info(
+                "key %s %s -> %s %s",
+                tile, message.get("press"), session.session_id[:8], session.label or ""
+            )
         elif kind == "pong":
             log.debug("pong")
         else:
@@ -184,10 +204,10 @@ def build_default_deck() -> Deck:
     # Unset is the normal case: the port is found by USB vendor id at every
     # connect attempt, so a replug onto a different tty just works.
     device = os.environ.get("AGENTDECK_DEVICE") or None
-    slots = int(os.environ.get("AGENTDECK_SLOTS", DEFAULT_SLOTS))
+    page_size = int(os.environ.get("AGENTDECK_SLOTS", DEFAULT_PAGE_SIZE))
     brightness = int(os.environ.get("AGENTDECK_BRIGHTNESS", MAX_BRIGHTNESS))
 
-    table = SessionTable(capacity=slots)
+    table = SessionTable(page_size=page_size)
     deck_holder: Dict[str, Deck] = {}
     link = SerialLink(
         open_port=lambda: open_serial_port(device),

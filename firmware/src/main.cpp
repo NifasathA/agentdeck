@@ -1,12 +1,16 @@
-// AgentDeck firmware -- Phase 0: one key, one NeoPixel, USB CDC.
+// AgentDeck firmware -- Waveshare ESP32-S3-Touch-LCD-1.54.
 //
-// The device is deliberately dumb. It knows slot indices and colours; it has
-// never heard of a session. Protocol: newline-delimited JSON, see
-// protocol/PROTOCOL.md.
+// Draws 1-4 state-coloured tiles with captions, plus page dots, and reports
+// button presses, taps and swipes. The device is deliberately dumb: it knows
+// tile positions and colours and has never heard of a session -- the daemon
+// owns paging and decides what belongs on screen.
+//
+// Protocol: newline-delimited JSON, see protocol/PROTOCOL.md.
 
 #include <Arduino.h>
 #include <Arduino_GFX_Library.h>
 #include <ArduinoJson.h>
+#include <Wire.h>
 
 // ---- pins: Waveshare ESP32-S3-Touch-LCD-1.54 -------------------------------
 // Values come from Waveshare's own examples for this board, not from a
@@ -32,6 +36,20 @@
 #ifndef PIN_KEY0
 #define PIN_KEY0 4  // onboard button, active low
 #endif
+// CST816 capacitive touch, same source as the display pins.
+#ifndef PIN_TOUCH_SDA
+#define PIN_TOUCH_SDA 42
+#endif
+#ifndef PIN_TOUCH_SCL
+#define PIN_TOUCH_SCL 41
+#endif
+#ifndef PIN_TOUCH_RST
+#define PIN_TOUCH_RST 47
+#endif
+#ifndef PIN_TOUCH_IRQ
+#define PIN_TOUCH_IRQ 48
+#endif
+#define CST816_ADDR 0x15
 
 static const char *FW_VERSION = "0.1.0";
 
@@ -57,24 +75,36 @@ static Arduino_DataBus *bus =
     new Arduino_ESP32SPI(PIN_LCD_DC, PIN_LCD_CS, PIN_LCD_SCK, PIN_LCD_MOSI, -1 /* MISO */);
 static Arduino_GFX *gfx = new Arduino_ST7789(bus, PIN_LCD_RST, 0 /* rotation */, true, 240, 240);
 
-// The 240x240 panel is split into a grid of tiles, one per slot, so several
-// sessions are visible at once. 4 slots = 2x2.
+// The panel shows 1-4 tiles, laid out to fill the screen, plus a row of dots
+// when there is more than one page of sessions. The daemon decides what is on
+// screen; the device only draws it and reports swipes.
 #ifndef SLOT_COUNT
 #define SLOT_COUNT 4
 #endif
-static const uint8_t GRID_COLS = 2;
-static const uint8_t GRID_ROWS = 2;
 static const uint16_t SCREEN_W = 240;
 static const uint16_t SCREEN_H = 240;
 static const uint8_t GUTTER = 3;  // black gap so adjacent tiles stay distinct
 
-// Tile labels. 9 chars is what fits across a 114px tile at text size 2.
-#define LABEL_MAX 10
+// Page dots
+static const int16_t DOT_STRIP_H = 16;  // reserved at the bottom when pages > 1
+static const int16_t DOT_RADIUS = 3;
+static const int16_t DOT_SPACING = 14;
+static const uint8_t MAX_DOTS = 12;  // beyond this the dots stop being readable
+
+// Tile labels. Stored long; truncated at draw time to whatever the tile is
+// wide, so a full-screen tile shows far more of the name than a quarter one.
+#define LABEL_MAX 24
 
 static State slots[SLOT_COUNT];
 static uint16_t lastDrawn[SLOT_COUNT];  // last colour painted per tile
 static char labels[SLOT_COUNT][LABEL_MAX];
 static bool labelDirty[SLOT_COUNT];
+
+// Current view, as last set by the daemon.
+static uint8_t viewTiles = 1;
+static uint8_t viewPage = 0;
+static uint8_t viewPages = 1;
+static bool layoutDirty = true;  // geometry changed -> wipe and repaint all
 static uint8_t brightnessPct = MAX_BRIGHTNESS_PCT;
 static uint32_t lastDrawAt = 0;
 
@@ -93,7 +123,22 @@ static bool longSent = false;
 static uint32_t keyChangedAt = 0;
 static bool lastRawDown = false;
 
-static bool linkWasUp = false;
+// Touch gesture recognition. We derive gestures from raw coordinates rather
+// than trusting the chip's built-in gesture register, which needs a motion mask
+// enabled and varies between CST816 variants.
+static const uint16_t TOUCH_POLL_MS = 20;
+static const int16_t SWIPE_MIN_DX = 40;    // horizontal travel that counts as a swipe
+static const int16_t TAP_MAX_MOVE = 35;    // a real finger tap smears ~30px on this panel
+static const uint16_t SWIPE_MAX_MS = 800;  // slower than this is a drag, not a swipe
+static const uint16_t TAP_MAX_MS = 700;
+
+static bool touchOk = false;
+static uint32_t lastTouchPollAt = 0;
+static bool touching = false;
+static bool touchLongSent = false;
+static int16_t touchStartX = 0, touchStartY = 0;
+static int16_t touchLastX = 0, touchLastY = 0;
+static uint32_t touchStartMs = 0;
 
 // ---- output ----------------------------------------------------------------
 
@@ -111,6 +156,7 @@ static void sendHello() {
   doc["display"] = displayOk;  // so a dead panel is visible in the daemon log
   doc["up_ms"] = millis();     // a reboot resets this; a spurious hello does not
   doc["slots"] = SLOT_COUNT;   // the daemon sizes its table from this
+  doc["touch"] = touchOk;      // false -> swipes will never arrive
   sendLine(doc);
 }
 
@@ -188,16 +234,75 @@ static uint16_t colorFor(State state, uint32_t now) {
   return gfx->color565(r, g, b);
 }
 
-// Pixel rectangle of one tile, inset by the gutter.
+// Height available to tiles: the dot strip only exists when it is needed.
+static int16_t tileAreaH() {
+  return viewPages > 1 ? SCREEN_H - DOT_STRIP_H : SCREEN_H;
+}
+
+// Pixel rectangle of one tile, inset by the gutter. Layouts:
+//   1 -> full screen        2 -> two stacked rows
+//   3 -> two on top, one full-width below      4 -> 2x2
+// Rows are preferred over columns for 2 and 3 because a full-width tile fits a
+// much longer label, and the label is what identifies the session.
 static void tileRect(uint8_t i, int16_t *x, int16_t *y, int16_t *w, int16_t *h) {
-  uint8_t col = i % GRID_COLS;
-  uint8_t row = i / GRID_COLS;
-  int16_t cellW = SCREEN_W / GRID_COLS;
-  int16_t cellH = SCREEN_H / GRID_ROWS;
+  int16_t areaH = tileAreaH();
+  int16_t col = 0, row = 0, cols = 1, rows = 1;
+
+  switch (viewTiles) {
+    case 1:
+      break;
+    case 2:
+      rows = 2;
+      row = i;
+      break;
+    case 3:
+      if (i < 2) {  // top row: two side by side
+        cols = 2;
+        rows = 2;
+        col = i;
+        row = 0;
+      } else {  // bottom: one full-width
+        cols = 1;
+        rows = 2;
+        col = 0;
+        row = 1;
+      }
+      break;
+    default:  // 4
+      cols = 2;
+      rows = 2;
+      col = i % 2;
+      row = i / 2;
+      break;
+  }
+
+  int16_t cellW = SCREEN_W / cols;
+  int16_t cellH = areaH / rows;
   *x = col * cellW + GUTTER;
   *y = row * cellH + GUTTER;
   *w = cellW - 2 * GUTTER;
   *h = cellH - 2 * GUTTER;
+}
+
+// One dot per page, current page filled bright.
+static void drawDots() {
+  if (viewPages <= 1) return;
+  uint8_t shown = viewPages > MAX_DOTS ? MAX_DOTS : viewPages;
+  int16_t cy = SCREEN_H - DOT_STRIP_H / 2;
+  int16_t totalW = (shown - 1) * DOT_SPACING;
+  int16_t cx = SCREEN_W / 2 - totalW / 2;
+
+  gfx->fillRect(0, SCREEN_H - DOT_STRIP_H, SCREEN_W, DOT_STRIP_H, BLACK);
+  for (uint8_t i = 0; i < shown; i++) {
+    bool active = (i == viewPage);
+    uint16_t color = active ? gfx->color565(230, 230, 240) : gfx->color565(70, 70, 80);
+    if (active) {
+      gfx->fillCircle(cx, cy, DOT_RADIUS, color);
+    } else {
+      gfx->drawCircle(cx, cy, DOT_RADIUS, color);
+    }
+    cx += DOT_SPACING;
+  }
 }
 
 // Black or white, whichever stays readable on `bg`. Unpacks RGB565 and uses the
@@ -212,18 +317,24 @@ static uint16_t textColorFor(uint16_t bg) {
 
 static void drawLabel(uint8_t i, int16_t x, int16_t y, int16_t w, int16_t h, uint16_t bg) {
   const char *label = labels[i];
-  char fallback[4];
-  if (label[0] == '\0') {  // no label yet -- show the slot number so the tile is still identifiable
-    snprintf(fallback, sizeof(fallback), "%u", i);
-    label = fallback;
+  char buf[LABEL_MAX + 1];
+  if (label[0] == '\0') {  // unlabelled -- show the tile number so it is still identifiable
+    snprintf(buf, sizeof(buf), "%u", i);
+  } else {
+    // 6px glyph at size 2 = 12px per char; leave a 2px margin each side.
+    int16_t fits = (w - 4) / 12;
+    if (fits < 1) fits = 1;
+    if (fits > LABEL_MAX) fits = LABEL_MAX;
+    strncpy(buf, label, fits);
+    buf[fits] = '\0';
   }
   gfx->setTextSize(2);
   gfx->setTextColor(textColorFor(bg));
-  int16_t textW = (int16_t)strlen(label) * 12;  // 6px glyph * size 2
+  int16_t textW = (int16_t)strlen(buf) * 12;
   int16_t tx = x + (w - textW) / 2;
   if (tx < x + 2) tx = x + 2;
   gfx->setCursor(tx, y + (h - 16) / 2);
-  gfx->print(label);
+  gfx->print(buf);
 }
 
 // Shown when the daemon has gone silent. Deliberately unlike any state colour:
@@ -253,16 +364,18 @@ static void renderDisplay() {
     }
     return;
   }
-  if (staleShown) {  // link came back -- repaint every tile from scratch
+  if (staleShown || layoutDirty) {  // geometry changed -- wipe and repaint all
     staleShown = false;
+    layoutDirty = false;
     gfx->fillScreen(BLACK);
     for (uint8_t i = 0; i < SLOT_COUNT; i++) {
       lastDrawn[i] = 0xFFFF;
       labelDirty[i] = true;
     }
+    drawDots();
   }
 
-  for (uint8_t i = 0; i < SLOT_COUNT; i++) {
+  for (uint8_t i = 0; i < viewTiles && i < SLOT_COUNT; i++) {
     uint16_t color = colorFor(slots[i], now);
     if (color == lastDrawn[i] && !labelDirty[i]) continue;  // skip the SPI traffic
     lastDrawn[i] = color;
@@ -304,6 +417,138 @@ static void pollKey() {
   }
 }
 
+// ---- touch -----------------------------------------------------------------
+
+static void sendSwipe(int8_t d) {
+  JsonDocument doc;
+  doc["t"] = "swipe";
+  doc["d"] = d;
+  sendLine(doc);
+}
+
+// Read finger count and position. False means the read failed (no chip, or bus
+// trouble) -- treated as "not touching" rather than as an error worth shouting
+// about, because a broken touch panel must not stop the deck from displaying.
+static bool touchRead(uint8_t *fingers, int16_t *x, int16_t *y) {
+  Wire.beginTransmission(CST816_ADDR);
+  Wire.write(0x01);  // GestureID; FingerNum and coordinates follow
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)CST816_ADDR, (uint8_t)6) != 6) return false;
+
+  Wire.read();                  // 0x01 GestureID -- unused, see note above
+  uint8_t num = Wire.read();    // 0x02 FingerNum
+  uint8_t xh = Wire.read();     // 0x03 XposH
+  uint8_t xl = Wire.read();     // 0x04 XposL
+  uint8_t yh = Wire.read();     // 0x05 YposH
+  uint8_t yl = Wire.read();     // 0x06 YposL
+
+  *fingers = num & 0x0F;
+  *x = (int16_t)(((xh & 0x0F) << 8) | xl);
+  *y = (int16_t)(((yh & 0x0F) << 8) | yl);
+  return true;
+}
+
+// Which tile a point falls in, or -1. Uses the same geometry as the renderer,
+// so hit areas can never drift from what is drawn.
+static int8_t tileAt(int16_t px, int16_t py) {
+  for (uint8_t i = 0; i < viewTiles && i < SLOT_COUNT; i++) {
+    int16_t x, y, w, h;
+    tileRect(i, &x, &y, &w, &h);
+    if (px >= x && px < x + w && py >= y && py < y + h) return (int8_t)i;
+  }
+  return -1;
+}
+
+static void touchBegin(int16_t x, int16_t y, uint32_t now) {
+  touching = true;
+  touchLongSent = false;
+  touchStartX = touchLastX = x;
+  touchStartY = touchLastY = y;
+  touchStartMs = now;
+}
+
+static void touchEnd(uint32_t now) {
+  touching = false;
+  if (touchLongSent) return;  // already reported as a long press
+
+  int16_t dx = touchLastX - touchStartX;
+  int16_t dy = touchLastY - touchStartY;
+  uint32_t dt = now - touchStartMs;
+
+  // Raw gesture telemetry. One line per release, so it is cheap, and it is the
+  // only way to tell "threshold too tight" from "coordinates in the wrong
+  // frame" without guessing. The daemon logs it at debug level.
+  {
+    JsonDocument dbg;
+    dbg["t"] = "touchdbg";
+    dbg["x"] = touchStartX;
+    dbg["y"] = touchStartY;
+    dbg["dx"] = dx;
+    dbg["dy"] = dy;
+    dbg["dt"] = (uint32_t)dt;
+    dbg["tile"] = tileAt(touchStartX, touchStartY);
+    sendLine(dbg);
+  }
+
+  if (abs(dx) >= SWIPE_MIN_DX && abs(dx) > abs(dy) && dt <= SWIPE_MAX_MS) {
+    // Swiping left drags the next page in from the right, as on a phone.
+    sendSwipe(dx < 0 ? 1 : -1);
+    return;
+  }
+  // Anything that is not a swipe is a tap, as long as it was brief. Measured
+  // taps smear 25-30px, which used to fall in a dead zone between the tap and
+  // swipe thresholds and produce no event at all.
+  if (dt <= TAP_MAX_MS && abs(dx) <= TAP_MAX_MOVE && abs(dy) <= TAP_MAX_MOVE) {
+    int8_t tile = tileAt(touchStartX, touchStartY);
+    if (tile >= 0) sendKey((uint8_t)tile, "short");
+  }
+}
+
+static void pollTouch() {
+  if (!touchOk) return;
+  uint32_t now = millis();
+  if (now - lastTouchPollAt < TOUCH_POLL_MS) return;
+  lastTouchPollAt = now;
+
+  uint8_t fingers = 0;
+  int16_t x = 0, y = 0;
+  if (!touchRead(&fingers, &x, &y)) return;
+
+  if (fingers > 0) {
+    if (!touching) {
+      touchBegin(x, y, now);
+    } else {
+      touchLastX = x;
+      touchLastY = y;
+      // Held still for long enough, and not a drag -> long press on that tile.
+      if (!touchLongSent && (now - touchStartMs) >= LONG_PRESS_MS &&
+          abs(x - touchStartX) <= TAP_MAX_MOVE && abs(y - touchStartY) <= TAP_MAX_MOVE) {
+        touchLongSent = true;
+        int8_t tile = tileAt(touchStartX, touchStartY);
+        if (tile >= 0) sendKey((uint8_t)tile, "long");
+      }
+    }
+  } else if (touching) {
+    touchEnd(now);
+  }
+}
+
+static bool touchInit() {
+  pinMode(PIN_TOUCH_RST, OUTPUT);
+  digitalWrite(PIN_TOUCH_RST, LOW);
+  delay(20);
+  digitalWrite(PIN_TOUCH_RST, HIGH);
+  delay(60);  // the chip needs a moment before it answers
+
+  pinMode(PIN_TOUCH_IRQ, INPUT_PULLUP);  // polled, not used as an interrupt
+  Wire.begin(PIN_TOUCH_SDA, PIN_TOUCH_SCL);
+  Wire.setClock(400000);
+
+  uint8_t fingers;
+  int16_t x, y;
+  return touchRead(&fingers, &x, &y);
+}
+
 // ---- rx --------------------------------------------------------------------
 
 static void handleMessage(const JsonDocument &doc) {
@@ -342,6 +587,22 @@ static void handleMessage(const JsonDocument &doc) {
     JsonDocument out;
     out["t"] = "pong";
     sendLine(out);
+  } else if (!strcmp(t, "view")) {
+    // The daemon owns paging; we just draw what it says.
+    int tiles = doc["tiles"] | 1;
+    int page = doc["page"] | 0;
+    int pages = doc["pages"] | 1;
+    if (tiles < 1) tiles = 1;
+    if (tiles > SLOT_COUNT) tiles = SLOT_COUNT;
+    if (pages < 1) pages = 1;
+    if (page < 0) page = 0;
+    if (page >= pages) page = pages - 1;
+    if (tiles != viewTiles || page != viewPage || pages != viewPages) {
+      viewTiles = (uint8_t)tiles;
+      viewPage = (uint8_t)page;
+      viewPages = (uint8_t)pages;
+      layoutDirty = true;
+    }
   } else if (!strcmp(t, "whoami")) {
     // The daemon asks on connect: `hello` is otherwise only sent at boot, so a
     // daemon started later (launchd) would never learn the slot count.
@@ -399,6 +660,7 @@ void setup() {
 
   displayOk = gfx->begin();
   if (displayOk) gfx->fillScreen(BLACK);  // the gutters between tiles
+  touchOk = touchInit();
 
   // Backlight on PWM so the brightness cap means something.
   ledcSetup(BL_CHANNEL, BL_FREQ_HZ, BL_RESOLUTION_BITS);
@@ -409,7 +671,6 @@ void setup() {
 
   uint32_t start = millis();
   while (!Serial && millis() - start < 2000) delay(10);
-  linkWasUp = (bool)Serial;
   sendHello();
 }
 
@@ -420,6 +681,7 @@ void loop() {
   // resyncs when *it* connects, which is the event that actually matters.
   pollSerial();
   pollKey();
+  pollTouch();
   renderDisplay();
   delay(5);
 }

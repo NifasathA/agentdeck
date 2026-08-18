@@ -1,22 +1,31 @@
-"""Session table: session id -> physical slot, plus per-session state.
+"""Session table: which sessions exist, and which are on screen right now.
 
-Pure data structure. No I/O, no clock -- the caller supplies ordering by the
-order in which it calls `apply`. The device never learns a session id; this is
-the only place the mapping exists.
+Pure data structure. No I/O, no clock -- ordering comes from the order the
+caller calls `apply`. The device never learns a session id; it is told only how
+many tiles to draw and what colour each one is.
+
+Sessions are held in arrival order and shown `page_size` at a time. Everything
+about paging lives here rather than in firmware, so the device stays a dumb
+surface: it renders a page and reports swipes, nothing more.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from .state import IDLE, HookEvent, next_state, reason_for
 
+DEFAULT_PAGE_SIZE = 4
+
 
 @dataclass(frozen=True)
 class SlotUpdate:
-    """Exactly the payload of a `slot` message, minus the `t` key."""
+    """Exactly the payload of a `slot` message, minus the `t` key.
+
+    `i` is a position on the *current page*, not a session identity.
+    """
 
     i: int
     agent: str
@@ -35,6 +44,19 @@ class SlotUpdate:
         }
 
 
+@dataclass(frozen=True)
+class View:
+    """What the screen should look like: layout, page position, and tiles."""
+
+    tiles: int
+    page: int
+    pages: int
+    slots: List[SlotUpdate]
+
+    def to_wire(self) -> dict:
+        return {"t": "view", "tiles": self.tiles, "page": self.page, "pages": self.pages}
+
+
 @dataclass
 class Session:
     session_id: str
@@ -42,7 +64,6 @@ class Session:
     state: str = IDLE
     reason: Optional[str] = None
     label: Optional[str] = None
-    slot: Optional[int] = None
 
 
 def _label_for(event: HookEvent) -> Optional[str]:
@@ -54,134 +75,115 @@ def _label_for(event: HookEvent) -> Optional[str]:
 
 
 class SessionTable:
-    """Tracks live sessions and owns slot assignment.
-
-    Sessions beyond `capacity` are still tracked but hold no slot; they are
-    promoted in arrival order as slots free up. Phase 0 runs with capacity=1.
-    """
-
-    def __init__(self, capacity: int = 1) -> None:
-        if capacity < 1:
-            raise ValueError("capacity must be >= 1")
-        self.capacity = capacity
+    def __init__(self, page_size: int = DEFAULT_PAGE_SIZE) -> None:
+        if page_size < 1:
+            raise ValueError("page_size must be >= 1")
+        self.page_size = page_size
+        self.page = 0
         self._sessions: Dict[str, Session] = {}
-        self._order: List[str] = []  # arrival order, used for promotion
+        self._order: List[str] = []  # arrival order
 
     # -- queries ---------------------------------------------------------
 
     def get(self, session_id: str) -> Optional[Session]:
         return self._sessions.get(session_id)
 
-    def slot_of(self, session_id: str) -> Optional[int]:
-        s = self._sessions.get(session_id)
-        return s.slot if s else None
+    def __len__(self) -> int:
+        return len(self._sessions)
 
-    def session_at(self, slot: int) -> Optional[Session]:
-        for s in self._sessions.values():
-            if s.slot == slot:
-                return s
-        return None
+    @property
+    def pages(self) -> int:
+        """At least 1, so an empty deck still has a page to show."""
+        if not self._order:
+            return 1
+        return (len(self._order) + self.page_size - 1) // self.page_size
 
-    def snapshot(self) -> List[SlotUpdate]:
-        """Every occupied slot, for re-sending after the device reboots."""
-        out = []
-        for i in range(self.capacity):
-            s = self.session_at(i)
-            if s is None:
-                out.append(SlotUpdate(i=i, agent="generic", state=IDLE))
-            else:
-                out.append(
-                    SlotUpdate(i=i, agent=s.agent, state=s.state, reason=s.reason, label=s.label)
-                )
-        return out
+    def sessions_on_page(self, page: Optional[int] = None) -> List[Session]:
+        page = self.page if page is None else page
+        start = page * self.page_size
+        return [self._sessions[sid] for sid in self._order[start : start + self.page_size]]
 
-    def set_capacity(self, capacity: int) -> bool:
-        """Resize the grid. Returns True if anything changed.
+    def session_at_tile(self, tile: int) -> Optional[Session]:
+        """Which session a given on-screen tile belongs to. Used for key presses."""
+        on_page = self.sessions_on_page()
+        return on_page[tile] if 0 <= tile < len(on_page) else None
 
-        Slots are reassigned in arrival order, so the longest-running sessions
-        keep the screen and the overflow is deterministic rather than whatever
-        the previous assignment happened to be.
-        """
-        if capacity < 1:
-            raise ValueError("capacity must be >= 1")
-        if capacity == self.capacity:
-            return False
-        self.capacity = capacity
-        for index, session_id in enumerate(self._order):
-            self._sessions[session_id].slot = index if index < capacity else None
-        return True
+    def view(self) -> View:
+        """The full description of the current screen."""
+        on_page = self.sessions_on_page()
+        if not on_page:
+            # Nothing running: one idle tile, rather than a blank screen that
+            # would be indistinguishable from a dead device.
+            return View(tiles=1, page=0, pages=1, slots=[SlotUpdate(i=0, agent="generic", state=IDLE)])
+        slots = [
+            SlotUpdate(i=i, agent=s.agent, state=s.state, reason=s.reason, label=s.label)
+            for i, s in enumerate(on_page)
+        ]
+        return View(tiles=len(on_page), page=self.page, pages=self.pages, slots=slots)
 
     # -- mutation --------------------------------------------------------
 
-    def apply(self, event: HookEvent) -> Optional[SlotUpdate]:
-        """Fold one hook event in. Returns the update to push, or None.
-
-        None means "nothing to show": either the state did not change, or the
-        session holds no slot (overflow).
-        """
+    def apply(self, event: HookEvent) -> bool:
+        """Fold one hook event in. Returns True if the screen needs redrawing."""
         session = self._sessions.get(event.session_id)
+        is_new = session is None
         if session is None:
             session = Session(session_id=event.session_id, agent=event.agent)
             self._sessions[event.session_id] = session
             self._order.append(event.session_id)
-            self._assign_free_slot(session)
 
         new_state = next_state(session.state, event)
         new_reason = reason_for(event)
         new_label = _label_for(event) or session.label
-
-        unchanged = (
-            new_state == session.state
-            and new_reason == session.reason
-            and new_label == session.label
+        changed = (
+            new_state != session.state
+            or new_reason != session.reason
+            or new_label != session.label
         )
-        session.state = new_state
-        session.reason = new_reason
-        session.label = new_label
+        session.state, session.reason, session.label = new_state, new_reason, new_label
 
-        if session.slot is None or unchanged:
-            return None
-        return SlotUpdate(
-            i=session.slot,
-            agent=session.agent,
-            state=session.state,
-            reason=session.reason,
-            label=session.label,
-        )
+        # A new session can change the layout or the page count even if it is
+        # not itself visible, so redraw on arrival regardless.
+        return is_new or (changed and self._is_visible(event.session_id))
 
-    def release(self, session_id: str) -> Optional[SlotUpdate]:
-        """Drop a session. Returns the update that blanks its slot, if it held one.
-
-        A freed slot is handed to the oldest waiting session, so the returned
-        update carries that session's state rather than `idle`.
-        """
-        session = self._sessions.pop(session_id, None)
-        if session is None:
-            return None
+    def release(self, session_id: str) -> bool:
+        """Drop a session. Returns True if the screen needs redrawing."""
+        if session_id not in self._sessions:
+            return False
+        del self._sessions[session_id]
         self._order.remove(session_id)
-        if session.slot is None:
-            return None
+        self._clamp_page()
+        return True
 
-        slot = session.slot
-        successor = next(
-            (self._sessions[sid] for sid in self._order if self._sessions[sid].slot is None),
-            None,
-        )
-        if successor is None:
-            return SlotUpdate(i=slot, agent=session.agent, state=IDLE)
-        successor.slot = slot
-        return SlotUpdate(
-            i=slot,
-            agent=successor.agent,
-            state=successor.state,
-            reason=successor.reason,
-            label=successor.label,
-        )
+    def set_page(self, page: int) -> bool:
+        """Jump to a page. Out-of-range values are clamped, not errors."""
+        page = max(0, min(page, self.pages - 1))
+        if page == self.page:
+            return False
+        self.page = page
+        return True
 
-    def _assign_free_slot(self, session: Session) -> None:
-        taken = {s.slot for s in self._sessions.values() if s.slot is not None}
-        for i in range(self.capacity):
-            if i not in taken:
-                session.slot = i
-                return
-        session.slot = None
+    def turn_page(self, delta: int) -> bool:
+        """Swipe. Wraps around, so you can always get back with one more swipe."""
+        if self.pages <= 1:
+            return False
+        return self.set_page((self.page + delta) % self.pages)
+
+    def set_page_size(self, page_size: int) -> bool:
+        if page_size < 1:
+            raise ValueError("page_size must be >= 1")
+        if page_size == self.page_size:
+            return False
+        self.page_size = page_size
+        self._clamp_page()
+        return True
+
+    # -- internals -------------------------------------------------------
+
+    def _is_visible(self, session_id: str) -> bool:
+        start = self.page * self.page_size
+        return session_id in self._order[start : start + self.page_size]
+
+    def _clamp_page(self) -> None:
+        if self.page > self.pages - 1:
+            self.page = self.pages - 1

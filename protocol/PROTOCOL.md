@@ -20,7 +20,7 @@ never repurpose them.
 
 ## Daemon → device
 
-### `slot` — set the state of one physical key/LED
+### `slot` — set the state of one tile
 
 ```json
 {"t":"slot","i":0,"agent":"claude","state":"working","reason":null,"label":"api-refactor"}
@@ -28,14 +28,31 @@ never repurpose them.
 
 | field   | type          | required | notes |
 |---------|---------------|----------|-------|
-| `i`     | int 0–8       | yes      | physical slot index. Out-of-range → dropped. |
+| `i`     | int 0–3       | yes      | tile index *on the current page*, not a session identity. Out-of-range → dropped. |
 | `agent` | string        | no       | `claude` \| `codex` \| `generic`. Display only. |
 | `state` | string        | yes      | see **States**. Unknown → dropped. |
 | `reason`| string\|null  | no       | why we are in this state (e.g. `permission_prompt`). Display only. |
-| `label` | string\|null  | no       | short human label, drawn in the tile. A string sets it; null or omitted clears it, so a freed tile never keeps the previous session's name. Truncated to 9 chars by the firmware. |
+| `label` | string\|null  | no       | short human label, drawn in the tile. A string sets it; null or omitted clears it, so a freed tile never keeps the previous session's name. Truncated at draw time to whatever the tile is wide, so a full-screen tile shows more of the name than a quarter one. |
 
 The device holds the last `slot` it was told per index. There is no "clear all";
 the daemon sets a slot to `idle` to blank it.
+
+### `view` — layout and page position
+
+```json
+{"t":"view","tiles":3,"page":1,"pages":4}
+```
+
+| field   | meaning |
+|---------|---------|
+| `tiles` | how many tiles to draw, 1-4. Layout: 1 = full screen, 2 = stacked rows, 3 = two on top + one full-width, 4 = 2x2 |
+| `page`  | zero-based index of the page being shown |
+| `pages` | total pages; more than 1 draws a dot per page at the bottom, current one filled |
+
+**The daemon owns paging.** It decides which sessions are on screen and sends
+their tiles as `slot` messages numbered 0..tiles-1. A tile index is a *screen
+position*, not a session identity: the same index means a different session
+after a swipe, so the daemon resolves key presses at the moment they arrive.
 
 ### `cfg` — device configuration
 
@@ -74,7 +91,7 @@ started later (launchd) would never learn the slot count.
 ### `hello` — emitted once on boot, and in reply to `whoami`
 
 ```json
-{"t":"hello","fw":"0.1.0","display":true,"slots":4,"up_ms":156200}
+{"t":"hello","fw":"0.1.0","display":true,"slots":4,"touch":true,"up_ms":156200}
 ```
 
 | field     | meaning |
@@ -83,6 +100,7 @@ started later (launchd) would never learn the slot count.
 | `display` | did the panel initialise? `false` means a dead screen, which is otherwise invisible |
 | `slots`   | how many tiles the device physically has. **The daemon resizes its table to this** — the device is the authority, or slots past the configured end vanish with no symptom |
 | `up_ms`   | uptime. A reboot resets it; use it to tell a real restart from a spurious hello |
+| `touch`   | did the CST816 answer? `false` means swipes and taps will never arrive |
 
 The daemon treats `hello` as "the device just came up and has forgotten
 everything" and re-sends every slot it owns.
@@ -102,6 +120,21 @@ actually matters.
 `press` is `short` or `long` (long = held ≥ 600 ms). Emitted on **release** for
 `short`, and at the 600 ms threshold for `long` (so a long press emits exactly
 one event, and no `short` follows it).
+
+### `swipe` — horizontal page gesture
+
+```json
+{"t":"swipe","d":1}
+```
+
+`d` is `1` for "next page" (swiping left, dragging the next page in from the
+right, as on a phone) or `-1` for the previous page. Any other value is ignored.
+Paging wraps, so one more swipe always gets you back.
+
+Gestures are derived from raw CST816 coordinates rather than the chip's gesture
+register, which needs a motion mask enabled and varies between variants.
+Measured on hardware: a finger tap smears 25-30px, so the tap threshold is 35px
+and anything not a swipe is treated as a tap.
 
 ### `enc` — encoder (Phase 1; documented here so the contract is stable)
 
@@ -132,11 +165,11 @@ one event, and no `short` follows it).
 | `error`    | agent or daemon error                            | solid red            |
 
 On the current hardware (Waveshare ESP32-S3-Touch-LCD-1.54) the indicator is a
-grid of tiles on the 240×240 panel — one tile per slot, 2×2 for four slots — each
-filled with its state colour and captioned with its `label`. `idle` is a dim
+grid of 1-4 tiles on the 240×240 panel, laid out to fill the screen, each filled
+with its state colour and captioned with its `label`. `idle` is a dim
 white fill rather than truly off, because on a backlit panel "off" and "broken"
 look identical. The colours and the protocol are identical either way; swapping
 the panel for nine NeoPixels is a firmware-local change.
 
-Slot index `i` is a physical key. **The firmware never sees a session id.**
-Session → slot mapping is owned entirely by the daemon.
+Tile index `i` is a screen position. **The firmware never sees a session id.**
+Session → tile mapping, and paging, are owned entirely by the daemon.
