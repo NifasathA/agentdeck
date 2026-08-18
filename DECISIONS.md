@@ -14,6 +14,37 @@ other than the account address, and `gh` cannot read it without the `user` scope
 
 ## Decided
 
+### The panel is split into a tile grid, one per session (human call, 2026-08-18)
+Phase 0 shipped with `AGENTDECK_SLOTS=1`, and the symptom found it immediately:
+the first session ever seen owned the only slot **forever** — nothing released
+it, because `SessionEnd` was never wired — so every other Claude Code session
+was invisible. Rather than pick a policy for which session wins one indicator,
+the human asked to use the screen: it now renders a 2×2 grid of tiles, each a
+slot, each captioned with its session's label. Default capacity is 4.
+
+This is Phase 1 work (`CLAUDE.md` §8) entered deliberately, not by accident.
+Still Phase 1 and not done: the encoder, per-tile touch input, and focus-on-press.
+
+### Labels are the project directory name
+`sessions.py` derives the label from each hook's `cwd` basename, which is what
+actually distinguishes concurrent sessions in practice. The firmware truncates
+to 9 chars (what fits a 114px tile at text size 2), auto-picks black or white
+text from the tile's luminance so contrast holds as colours change, and falls
+back to the slot number so an unlabelled tile is still identifiable.
+
+### `hello` is a boot announcement only
+The firmware used to re-announce when it detected the host attaching. On this
+board's USB-Serial/JTAG peripheral `(bool)Serial` flickers about every 145s, so
+that fired 379 times overnight and made the device look like it was in a reboot
+loop. The `up_ms` field added to `hello` proved uptime never reset. Removed —
+the daemon resyncs when *it* connects, which is the event that matters.
+
+### Hooks are logged even when they change nothing
+A session with no free slot used to vanish silently, which is indistinguishable
+from a hook that never fired — and that ambiguity is exactly what made the
+one-slot bug hard to see. Every hook now logs; an unslotted one logs
+`[NO SLOT: N in use]`.
+
 ### The LCD is the Phase 0 status surface (human call, 2026-08-16)
 The hardware is a **Waveshare ESP32-S3-Touch-LCD-1.54** (ST7789 240×240, CST816
 touch, 3 onboard buttons, 16MB flash / 8MB PSRAM). It has no onboard WS2812, so

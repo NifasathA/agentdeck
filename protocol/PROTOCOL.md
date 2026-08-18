@@ -32,7 +32,7 @@ never repurpose them.
 | `agent` | string        | no       | `claude` \| `codex` \| `generic`. Display only. |
 | `state` | string        | yes      | see **States**. Unknown → dropped. |
 | `reason`| string\|null  | no       | why we are in this state (e.g. `permission_prompt`). Display only. |
-| `label` | string\|null  | no       | short human label. Phase 0: ignored (no OLED). |
+| `label` | string\|null  | no       | short human label, drawn in the tile. A string sets it; null or omitted clears it, so a freed tile never keeps the previous session's name. Truncated to 9 chars by the firmware. |
 
 The device holds the last `slot` it was told per index. There is no "clear all";
 the daemon sets a slot to `idle` to blank it.
@@ -105,10 +105,12 @@ one event, and no `short` follows it).
 | `done`     | turn finished                                    | solid green          |
 | `error`    | agent or daemon error                            | solid red            |
 
-On the current hardware (Waveshare ESP32-S3-Touch-LCD-1.54) the indicator is the
-whole 240×240 panel filled with the state colour, so `idle` is a near-black fill
-rather than truly off. The colours and the protocol are identical either way —
-swapping the panel for a NeoPixel is a firmware-local change.
+On the current hardware (Waveshare ESP32-S3-Touch-LCD-1.54) the indicator is a
+grid of tiles on the 240×240 panel — one tile per slot, 2×2 for four slots — each
+filled with its state colour and captioned with its `label`. `idle` is a dim
+white fill rather than truly off, because on a backlit panel "off" and "broken"
+look identical. The colours and the protocol are identical either way; swapping
+the panel for nine NeoPixels is a firmware-local change.
 
 Slot index `i` is a physical key. **The firmware never sees a session id.**
 Session → slot mapping is owned entirely by the daemon.

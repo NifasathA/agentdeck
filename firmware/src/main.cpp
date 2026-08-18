@@ -57,9 +57,25 @@ static Arduino_DataBus *bus =
     new Arduino_ESP32SPI(PIN_LCD_DC, PIN_LCD_CS, PIN_LCD_SCK, PIN_LCD_MOSI, -1 /* MISO */);
 static Arduino_GFX *gfx = new Arduino_ST7789(bus, PIN_LCD_RST, 0 /* rotation */, true, 240, 240);
 
-static State slot0 = ST_IDLE;
+// The 240x240 panel is split into a grid of tiles, one per slot, so several
+// sessions are visible at once. 4 slots = 2x2.
+#ifndef SLOT_COUNT
+#define SLOT_COUNT 4
+#endif
+static const uint8_t GRID_COLS = 2;
+static const uint8_t GRID_ROWS = 2;
+static const uint16_t SCREEN_W = 240;
+static const uint16_t SCREEN_H = 240;
+static const uint8_t GUTTER = 3;  // black gap so adjacent tiles stay distinct
+
+// Tile labels. 9 chars is what fits across a 114px tile at text size 2.
+#define LABEL_MAX 10
+
+static State slots[SLOT_COUNT];
+static uint16_t lastDrawn[SLOT_COUNT];  // last colour painted per tile
+static char labels[SLOT_COUNT][LABEL_MAX];
+static bool labelDirty[SLOT_COUNT];
 static uint8_t brightnessPct = MAX_BRIGHTNESS_PCT;
-static uint16_t lastDrawn = 0xFFFF;  // impossible RGB565 -> forces a first draw
 static uint32_t lastDrawAt = 0;
 
 static char rxBuf[RX_BUF_SIZE];
@@ -87,6 +103,7 @@ static void sendHello() {
   doc["t"] = "hello";
   doc["fw"] = FW_VERSION;
   doc["display"] = displayOk;  // so a dead panel is visible in the daemon log
+  doc["up_ms"] = millis();     // a reboot resets this; a spurious hello does not
   sendLine(doc);
 }
 
@@ -164,15 +181,59 @@ static uint16_t colorFor(State state, uint32_t now) {
   return gfx->color565(r, g, b);
 }
 
+// Pixel rectangle of one tile, inset by the gutter.
+static void tileRect(uint8_t i, int16_t *x, int16_t *y, int16_t *w, int16_t *h) {
+  uint8_t col = i % GRID_COLS;
+  uint8_t row = i / GRID_COLS;
+  int16_t cellW = SCREEN_W / GRID_COLS;
+  int16_t cellH = SCREEN_H / GRID_ROWS;
+  *x = col * cellW + GUTTER;
+  *y = row * cellH + GUTTER;
+  *w = cellW - 2 * GUTTER;
+  *h = cellH - 2 * GUTTER;
+}
+
+// Black or white, whichever stays readable on `bg`. Unpacks RGB565 and uses the
+// usual luma weights.
+static uint16_t textColorFor(uint16_t bg) {
+  uint16_t r = ((bg >> 11) & 0x1F) * 255 / 31;
+  uint16_t g = ((bg >> 5) & 0x3F) * 255 / 63;
+  uint16_t b = (bg & 0x1F) * 255 / 31;
+  uint16_t luma = (uint16_t)((r * 299UL + g * 587UL + b * 114UL) / 1000UL);
+  return luma > 140 ? BLACK : WHITE;
+}
+
+static void drawLabel(uint8_t i, int16_t x, int16_t y, int16_t w, int16_t h, uint16_t bg) {
+  const char *label = labels[i];
+  char fallback[4];
+  if (label[0] == '\0') {  // no label yet -- show the slot number so the tile is still identifiable
+    snprintf(fallback, sizeof(fallback), "%u", i);
+    label = fallback;
+  }
+  gfx->setTextSize(2);
+  gfx->setTextColor(textColorFor(bg));
+  int16_t textW = (int16_t)strlen(label) * 12;  // 6px glyph * size 2
+  int16_t tx = x + (w - textW) / 2;
+  if (tx < x + 2) tx = x + 2;
+  gfx->setCursor(tx, y + (h - 16) / 2);
+  gfx->print(label);
+}
+
 static void renderDisplay() {
   uint32_t now = millis();
   if (now - lastDrawAt < REDRAW_INTERVAL_MS) return;
   lastDrawAt = now;
 
-  uint16_t color = colorFor(slot0, now);
-  if (color == lastDrawn) return;  // nothing changed; skip the SPI traffic
-  lastDrawn = color;
-  gfx->fillScreen(color);
+  for (uint8_t i = 0; i < SLOT_COUNT; i++) {
+    uint16_t color = colorFor(slots[i], now);
+    if (color == lastDrawn[i] && !labelDirty[i]) continue;  // skip the SPI traffic
+    lastDrawn[i] = color;
+    labelDirty[i] = false;
+    int16_t x, y, w, h;
+    tileRect(i, &x, &y, &w, &h);
+    gfx->fillRect(x, y, w, h, color);
+    drawLabel(i, x, y, w, h, color);
+  }
 }
 
 static void applyBrightness() {
@@ -214,11 +275,23 @@ static void handleMessage(const JsonDocument &doc) {
   if (!strcmp(t, "slot")) {
     if (!doc["i"].is<int>()) return;
     int i = doc["i"].as<int>();
-    if (i != 0) return;  // Phase 0 has exactly one slot
+    if (i < 0 || i >= SLOT_COUNT) return;
     const char *state = doc["state"];
     if (!isKnownState(state)) return;
-    slot0 = parseState(state);
-    lastDrawn = 0xFFFF;  // force a redraw even if the new colour matches
+    slots[i] = parseState(state);
+    lastDrawn[i] = 0xFFFF;  // force a redraw even if the new colour matches
+
+    // A string sets the label; anything else (null, or the key omitted) clears
+    // it, so a freed tile never keeps the previous session's name. The daemon
+    // always sends the key, so there is no third case to reason about.
+    char next[LABEL_MAX] = {0};
+    if (doc["label"].is<const char *>()) {
+      strncpy(next, doc["label"].as<const char *>(), LABEL_MAX - 1);
+    }
+    if (strcmp(next, labels[i]) != 0) {
+      strcpy(labels[i], next);
+      labelDirty[i] = true;
+    }
   } else if (!strcmp(t, "cfg")) {
     if (doc["brightness"].is<int>()) {
       int b = doc["brightness"].as<int>();
@@ -274,7 +347,15 @@ void setup() {
   Serial.begin(115200);  // USB CDC: baud is ignored
   pinMode(PIN_KEY0, INPUT_PULLUP);
 
+  for (uint8_t i = 0; i < SLOT_COUNT; i++) {
+    slots[i] = ST_IDLE;
+    lastDrawn[i] = 0xFFFF;  // impossible RGB565 -> forces a first draw
+    labels[i][0] = '\0';
+    labelDirty[i] = true;
+  }
+
   displayOk = gfx->begin();
+  if (displayOk) gfx->fillScreen(BLACK);  // the gutters between tiles
 
   // Backlight on PWM so the brightness cap means something.
   ledcSetup(BL_CHANNEL, BL_FREQ_HZ, BL_RESOLUTION_BITS);
@@ -290,12 +371,10 @@ void setup() {
 }
 
 void loop() {
-  // The host may start after us, or restart. Re-announce on reconnect so the
-  // daemon knows to resend every slot.
-  bool up = (bool)Serial;
-  if (up && !linkWasUp) sendHello();
-  linkWasUp = up;
-
+  // No reconnect detection here: on this board's USB-Serial/JTAG peripheral
+  // `(bool)Serial` flickers every ~145s, which made the device look like it was
+  // rebooting all night. `hello` is a boot announcement only; the daemon
+  // resyncs when *it* connects, which is the event that actually matters.
   pollSerial();
   pollKey();
   renderDisplay();

@@ -20,7 +20,9 @@ Agents ──hooks (curl)──► agentdeckd (127.0.0.1) ──USB CDC (JSON li
 ## Setup
 
 1. **No wiring needed.** The target board is a **Waveshare ESP32-S3-Touch-LCD-1.54**:
-   its ST7789 panel is the status surface and its onboard button (GPIO4) is key 0.
+   its ST7789 panel is the status surface — split into a 2x2 grid of tiles, one
+   per concurrent session, each captioned with that session's project name — and
+   its onboard button (GPIO4) is key 0.
    Different board? Change the `-D` pin flags in `firmware/platformio.ini` —
    don't edit `main.cpp`.
 2. **Flash it.** `cd firmware && pio run -t upload`
@@ -44,8 +46,9 @@ Agents ──hooks (curl)──► agentdeckd (127.0.0.1) ──USB CDC (JSON li
    `"hooks"` block from `hooks/claude/settings.sample.json` into
    `~/.claude/settings.json` (or a project `.claude/settings.json`), replacing
    `ABSOLUTE_PATH` with this checkout's path.
-8. **Use it.** Start a Claude Code session: the screen pulses cyan. Hit a
-   permission prompt: amber. Finish a turn: green.
+8. **Use it.** Start a Claude Code session: its tile pulses cyan. Hit a
+   permission prompt: amber. Finish a turn: green. Exit: the tile frees for the
+   next session. Up to four sessions are visible at once.
 
 Full hardware checklist: `MANUAL-TEST.md`.
 
@@ -55,7 +58,7 @@ Full hardware checklist: `MANUAL-TEST.md`.
 |---------|---------|---------|
 | `AGENTDECK_DEVICE` | *(required)* | serial port of the deck |
 | `AGENTDECK_HTTP_PORT` | `8787` | loopback HTTP port |
-| `AGENTDECK_SLOTS` | `1` | physical keys (Phase 0: 1) |
+| `AGENTDECK_SLOTS` | `4` | tiles on screen; must match `SLOT_COUNT` in the firmware |
 | `AGENTDECK_BRIGHTNESS` | `30` | backlight %, capped at 30 by the firmware |
 | `AGENTDECK_LOG` | `INFO` | log level |
 | `AGENTDECK_URL` | `http://127.0.0.1:8787/claude` | read by `deck.sh` |

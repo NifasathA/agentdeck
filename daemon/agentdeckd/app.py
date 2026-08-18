@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8787
-DEFAULT_SLOTS = 1  # Phase 0: one key, one LED
+DEFAULT_SLOTS = 4  # 2x2 grid of tiles on the 240x240 panel
 MAX_BRIGHTNESS = 30  # firmware clamps too; this is the daemon-side promise
 
 
@@ -39,8 +39,42 @@ class Deck:
         self._lock = threading.Lock()
 
     def handle_hook(self, event: HookEvent) -> Optional[dict]:
+        if event.event == "SessionEnd":
+            # Free the tile, and hand it to whichever session has been waiting
+            # for one. Without this a slot is held forever by a dead session.
+            with self._lock:
+                update = self.table.release(event.session_id)
+            if update is None:
+                log.debug("%s SessionEnd (no slot held) %s", event.agent, event.session_id[:8])
+                return None
+            log.info(
+                "%s SessionEnd -> slot %d now %s %s",
+                event.agent, update.i, update.state, event.session_id[:8]
+            )
+            wire = update.to_wire()
+            self.link.send(wire)
+            return wire
+
         with self._lock:
             update = self.table.apply(event)
+            session = self.table.get(event.session_id)
+        # Log every hook, including the ones that change nothing. Without this a
+        # session that never reaches the deck is indistinguishable from a hook
+        # that never fired, which is exactly the case that needs debugging.
+        state = session.state if session else "?"
+        if update is not None:
+            log.info(
+                "%s %s -> %s [slot %d] %s",
+                event.agent, event.event, state, update.i, event.session_id[:8]
+            )
+        elif session is not None and session.slot is None:
+            log.info(
+                "%s %s -> %s [NO SLOT: %d in use] %s",
+                event.agent, event.event, state, self.table.capacity, event.session_id[:8]
+            )
+        else:
+            log.debug("%s %s -> %s (no change) %s", event.agent, event.event, state,
+                      event.session_id[:8])
         if update is None:
             return None
         wire = update.to_wire()
@@ -58,7 +92,12 @@ class Deck:
     def handle_device_message(self, message: Dict[str, Any]) -> None:
         kind = message.get("t")
         if kind == "hello":
-            log.info("device booted, fw=%s -- resyncing slots", message.get("fw"))
+            log.info(
+                "device hello: fw=%s display=%s up=%ss -- resyncing slots",
+                message.get("fw"),
+                message.get("display"),
+                round((message.get("up_ms") or 0) / 1000, 1),
+            )
             self.resync()
         elif kind == "key":
             # Phase 0: keys are observed only. Focus/act lands in Phase 1.

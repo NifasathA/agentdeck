@@ -42,6 +42,13 @@
           { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
         ]
       }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/deck.sh", "timeout": 5 }
+        ]
+      }
     ]
   }
 }
