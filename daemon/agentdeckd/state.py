@@ -36,6 +36,9 @@ class HookEvent:
     source: Optional[str] = None
     label: Optional[str] = None
     cwd: Optional[str] = None
+    # Where the session lives, captured by the hook shim (payloads omit it).
+    tty: Optional[str] = None
+    term: Optional[str] = None
 
 
 def next_state(current: str, event: HookEvent) -> str:

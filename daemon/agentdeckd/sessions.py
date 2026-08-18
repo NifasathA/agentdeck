@@ -75,6 +75,9 @@ class Session:
     state: str = IDLE
     reason: Optional[str] = None
     label: Optional[str] = None
+    cwd: Optional[str] = None
+    tty: Optional[str] = None
+    term: Optional[str] = None
 
 
 def _label_for(event: HookEvent) -> Optional[str]:
@@ -170,6 +173,11 @@ class SessionTable:
             or new_label != session.label
         )
         session.state, session.reason, session.label = new_state, new_reason, new_label
+        # Keep the newest terminal we were told about: a session that moves
+        # window (tmux, a reattached shell) should still be focusable.
+        session.cwd = event.cwd or session.cwd
+        session.tty = event.tty or session.tty
+        session.term = event.term or session.term
 
         # A new session can change the layout or page count even when it is not
         # itself visible. And an off-screen session entering or leaving an

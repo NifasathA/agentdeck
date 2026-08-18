@@ -185,12 +185,11 @@ def test_key_on_an_empty_tile_is_harmless(client, deck, caplog):
     assert "empty tile" in caplog.text
 
 
-def test_the_same_tile_means_a_different_session_after_a_swipe(client, deck, caplog):
+def test_the_same_tile_means_a_different_session_after_a_swipe(client, deck):
     start(client, *"abcde")
+    assert deck.table.session_at_tile(0).session_id == "a"
     deck.handle_device_message({"t": "swipe", "d": 1})
-    with caplog.at_level("INFO"):
-        deck.handle_device_message({"t": "key", "i": 0, "press": "short"})
-    assert caplog.text.rstrip().endswith("e")  # tile 0 is now session "e", not "a"
+    assert deck.table.session_at_tile(0).session_id == "e"  # same tile, page 2
 
 
 # -- device handshake ----------------------------------------------------
@@ -249,3 +248,47 @@ def test_brightness_is_capped(deck):
 
 def test_healthz(client):
     assert client.get("/healthz").json() == {"ok": True, "device": True}
+
+
+# -- focus on press ------------------------------------------------------
+
+
+def test_terminal_info_is_captured_from_query_params(client, deck):
+    client.post(
+        "/claude?tty=/dev/ttys004&term=vscode",
+        json={"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/x/proj"},
+    )
+    s = deck.table.get("s1")
+    assert (s.tty, s.term, s.cwd) == ("/dev/ttys004", "vscode", "/x/proj")
+
+
+def test_terminal_info_survives_a_later_hook_without_it(client, deck):
+    client.post(
+        "/claude?tty=/dev/ttys004&term=vscode",
+        json={"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/x/proj"},
+    )
+    post(client, session_id="s1", hook_event_name="Stop")  # no query params
+    s = deck.table.get("s1")
+    assert (s.tty, s.term) == ("/dev/ttys004", "vscode")
+
+
+def test_pressing_a_tile_focuses_that_session(client, deck, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "agentdeckd.app.actions.focus_async", lambda *a: calls.append(a)
+    )
+    client.post(
+        "/claude?tty=/dev/ttys004&term=vscode",
+        json={"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/x/proj"},
+    )
+    deck.handle_device_message({"t": "key", "i": 0, "press": "short"})
+    assert calls == [("vscode", "/dev/ttys004", "/x/proj")]
+
+
+def test_pressing_an_empty_tile_focuses_nothing(client, deck, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "agentdeckd.app.actions.focus_async", lambda *a: calls.append(a)
+    )
+    deck.handle_device_message({"t": "key", "i": 2, "press": "short"})
+    assert calls == []

@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, Request, Response
 
+from . import actions
 from .sessions import SessionTable
 from .serial_link import SerialLink, open_serial_port
 from .state import HookEvent
@@ -137,18 +138,23 @@ class Deck:
             if session is None:
                 log.info("key %s %s -- empty tile", tile, message.get("press"))
                 return
-            # Acting on the session lands in Phase 1 (focus the terminal).
             log.info(
-                "key %s %s -> %s %s",
-                tile, message.get("press"), session.session_id[:8], session.label or ""
+                "key %s %s -> %s %s (term=%s tty=%s)",
+                tile, message.get("press"), session.session_id[:8],
+                session.label or "", session.term, session.tty,
             )
+            # Focus off the serial reader thread: AppleScript can take a moment
+            # and must never stall incoming device messages.
+            actions.focus_async(session.term, session.tty, session.cwd)
         elif kind == "pong":
             log.debug("pong")
         else:
             log.debug("unhandled device message: %s", message)
 
 
-def _hook_event(agent: str, payload: Dict[str, Any]) -> Optional[HookEvent]:
+def _hook_event(
+    agent: str, payload: Dict[str, Any], tty: Optional[str] = None, term: Optional[str] = None
+) -> Optional[HookEvent]:
     """Normalize a raw hook payload. None if it is unusable."""
     session_id = payload.get("session_id")
     name = payload.get("hook_event_name")
@@ -160,6 +166,8 @@ def _hook_event(agent: str, payload: Dict[str, Any]) -> Optional[HookEvent]:
         event=name,
         source=payload.get("source") if isinstance(payload.get("source"), str) else None,
         cwd=payload.get("cwd") if isinstance(payload.get("cwd"), str) else None,
+        tty=tty or None,
+        term=term or None,
     )
 
 
@@ -187,7 +195,11 @@ def create_app(deck: Deck, start_link: bool = True) -> FastAPI:
             return Response(status_code=204)
         if not isinstance(payload, dict):
             return Response(status_code=204)
-        event = _hook_event("claude", payload)
+        event = _hook_event(
+            "claude", payload,
+            tty=request.query_params.get("tty"),
+            term=request.query_params.get("term"),
+        )
         if event is None:
             log.debug("unusable claude payload: %s", payload)
             return Response(status_code=204)
