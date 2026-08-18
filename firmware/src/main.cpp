@@ -104,6 +104,8 @@ static bool labelDirty[SLOT_COUNT];
 static uint8_t viewTiles = 1;
 static uint8_t viewPage = 0;
 static uint8_t viewPages = 1;
+static uint16_t viewAttn = 0;   // bit per page: a session there needs the human
+static int8_t selectedTile = -1;  // last tapped tile, outlined so a tap is visible
 static bool layoutDirty = true;  // geometry changed -> wipe and repaint all
 static uint8_t brightnessPct = MAX_BRIGHTNESS_PCT;
 static uint32_t lastDrawAt = 0;
@@ -295,12 +297,21 @@ static void drawDots() {
   gfx->fillRect(0, SCREEN_H - DOT_STRIP_H, SCREEN_W, DOT_STRIP_H, BLACK);
   for (uint8_t i = 0; i < shown; i++) {
     bool active = (i == viewPage);
-    uint16_t color = active ? gfx->color565(230, 230, 240) : gfx->color565(70, 70, 80);
-    if (active) {
+    bool attn = (viewAttn >> i) & 1;
+    // Colour says "someone there needs you", fill says "you are here". An
+    // off-screen session waiting is otherwise completely silent.
+    uint16_t color;
+    if (attn) {
+      color = gfx->color565(255, 140, 0);  // the same amber as the waiting state
+    } else {
+      color = active ? gfx->color565(230, 230, 240) : gfx->color565(70, 70, 80);
+    }
+    if (active || attn) {
       gfx->fillCircle(cx, cy, DOT_RADIUS, color);
     } else {
       gfx->drawCircle(cx, cy, DOT_RADIUS, color);
     }
+    if (active) gfx->drawCircle(cx, cy, DOT_RADIUS + 3, color);  // ring marks the current page
     cx += DOT_SPACING;
   }
 }
@@ -352,6 +363,17 @@ static void renderStale() {
   gfx->print("state is stale");
 }
 
+// Selection ring: white outside, black inside. Picking one colour by luminance
+// looked fine on the pulsing cyan and vanished on amber and green, so instead
+// of tuning a threshold that will keep breaking on new colours, draw both --
+// one of the two always contrasts, whatever the tile is doing.
+static void drawSelection(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t bg) {
+  (void)bg;
+  gfx->drawRect(x, y, w, h, WHITE);
+  gfx->drawRect(x + 1, y + 1, w - 2, h - 2, WHITE);
+  gfx->drawRect(x + 2, y + 2, w - 4, h - 4, BLACK);
+}
+
 static void renderDisplay() {
   uint32_t now = millis();
   if (now - lastDrawAt < REDRAW_INTERVAL_MS) return;
@@ -384,6 +406,7 @@ static void renderDisplay() {
     tileRect(i, &x, &y, &w, &h);
     gfx->fillRect(x, y, w, h, color);
     drawLabel(i, x, y, w, h, color);
+    if (i == selectedTile) drawSelection(x, y, w, h, color);
   }
 }
 
@@ -459,6 +482,15 @@ static int8_t tileAt(int16_t px, int16_t py) {
   return -1;
 }
 
+// Highlight immediately on touch rather than waiting for the daemon: a press
+// must feel acknowledged even if the host is busy or gone.
+static void selectTile(int8_t tile) {
+  if (tile == selectedTile) return;
+  if (selectedTile >= 0 && selectedTile < SLOT_COUNT) lastDrawn[selectedTile] = 0xFFFF;
+  selectedTile = tile;
+  if (tile >= 0 && tile < SLOT_COUNT) lastDrawn[tile] = 0xFFFF;
+}
+
 static void touchBegin(int16_t x, int16_t y, uint32_t now) {
   touching = true;
   touchLongSent = false;
@@ -500,7 +532,10 @@ static void touchEnd(uint32_t now) {
   // swipe thresholds and produce no event at all.
   if (dt <= TAP_MAX_MS && abs(dx) <= TAP_MAX_MOVE && abs(dy) <= TAP_MAX_MOVE) {
     int8_t tile = tileAt(touchStartX, touchStartY);
-    if (tile >= 0) sendKey((uint8_t)tile, "short");
+    if (tile >= 0) {
+      selectTile(tile);
+      sendKey((uint8_t)tile, "short");
+    }
   }
 }
 
@@ -525,7 +560,10 @@ static void pollTouch() {
           abs(x - touchStartX) <= TAP_MAX_MOVE && abs(y - touchStartY) <= TAP_MAX_MOVE) {
         touchLongSent = true;
         int8_t tile = tileAt(touchStartX, touchStartY);
-        if (tile >= 0) sendKey((uint8_t)tile, "long");
+        if (tile >= 0) {
+          selectTile(tile);
+          sendKey((uint8_t)tile, "long");
+        }
       }
     }
   } else if (touching) {
@@ -597,10 +635,21 @@ static void handleMessage(const JsonDocument &doc) {
     if (pages < 1) pages = 1;
     if (page < 0) page = 0;
     if (page >= pages) page = pages - 1;
-    if (tiles != viewTiles || page != viewPage || pages != viewPages) {
+    uint16_t attn = 0;
+    JsonArrayConst arr = doc["attn"];
+    uint8_t bit = 0;
+    for (JsonVariantConst v : arr) {
+      if (bit >= 16) break;
+      if (v.as<int>() != 0) attn |= (uint16_t)1 << bit;
+      bit++;
+    }
+    if (tiles != viewTiles || page != viewPage || pages != viewPages || attn != viewAttn) {
+      bool pageMoved = (page != viewPage);
       viewTiles = (uint8_t)tiles;
       viewPage = (uint8_t)page;
       viewPages = (uint8_t)pages;
+      viewAttn = attn;
+      if (pageMoved) selectedTile = -1;  // the tile under your finger is a different session now
       layoutDirty = true;
     }
   } else if (!strcmp(t, "whoami")) {

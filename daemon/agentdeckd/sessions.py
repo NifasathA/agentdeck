@@ -15,9 +15,13 @@ import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from .state import IDLE, HookEvent, next_state, reason_for
+from .state import APPROVAL, IDLE, WAITING, HookEvent, next_state, reason_for
 
 DEFAULT_PAGE_SIZE = 4
+
+# States that mean "a human is needed here". These drive the page dots, so an
+# off-screen session that is blocked can still announce itself.
+ATTENTION_STATES = frozenset({WAITING, APPROVAL})
 
 
 @dataclass(frozen=True)
@@ -52,9 +56,16 @@ class View:
     page: int
     pages: int
     slots: List[SlotUpdate]
+    attn: List[int]  # per page: 1 if any session on it needs the human
 
     def to_wire(self) -> dict:
-        return {"t": "view", "tiles": self.tiles, "page": self.page, "pages": self.pages}
+        return {
+            "t": "view",
+            "tiles": self.tiles,
+            "page": self.page,
+            "pages": self.pages,
+            "attn": self.attn,
+        }
 
 
 @dataclass
@@ -108,18 +119,35 @@ class SessionTable:
         on_page = self.sessions_on_page()
         return on_page[tile] if 0 <= tile < len(on_page) else None
 
+    def attention_by_page(self) -> List[int]:
+        """1 per page that holds a session needing the human.
+
+        This is what makes an off-screen `waiting` visible at all: without it
+        you would have to swipe around hunting for the session that is blocked.
+        """
+        return [
+            int(any(s.state in ATTENTION_STATES for s in self.sessions_on_page(p)))
+            for p in range(self.pages)
+        ]
+
     def view(self) -> View:
         """The full description of the current screen."""
         on_page = self.sessions_on_page()
         if not on_page:
             # Nothing running: one idle tile, rather than a blank screen that
             # would be indistinguishable from a dead device.
-            return View(tiles=1, page=0, pages=1, slots=[SlotUpdate(i=0, agent="generic", state=IDLE)])
+            return View(
+                tiles=1, page=0, pages=1,
+                slots=[SlotUpdate(i=0, agent="generic", state=IDLE)], attn=[0],
+            )
         slots = [
             SlotUpdate(i=i, agent=s.agent, state=s.state, reason=s.reason, label=s.label)
             for i, s in enumerate(on_page)
         ]
-        return View(tiles=len(on_page), page=self.page, pages=self.pages, slots=slots)
+        return View(
+            tiles=len(on_page), page=self.page, pages=self.pages,
+            slots=slots, attn=self.attention_by_page(),
+        )
 
     # -- mutation --------------------------------------------------------
 
@@ -132,6 +160,7 @@ class SessionTable:
             self._sessions[event.session_id] = session
             self._order.append(event.session_id)
 
+        old_state = session.state
         new_state = next_state(session.state, event)
         new_reason = reason_for(event)
         new_label = _label_for(event) or session.label
@@ -142,9 +171,17 @@ class SessionTable:
         )
         session.state, session.reason, session.label = new_state, new_reason, new_label
 
-        # A new session can change the layout or the page count even if it is
-        # not itself visible, so redraw on arrival regardless.
-        return is_new or (changed and self._is_visible(event.session_id))
+        # A new session can change the layout or page count even when it is not
+        # itself visible. And an off-screen session entering or leaving an
+        # attention state changes that page's dot, so the screen must redraw
+        # even though no tile did -- otherwise the dot silently lies.
+        if is_new:
+            return True
+        if not changed:
+            return False
+        return self._is_visible(event.session_id) or self._attention_changed(
+            old_state, new_state
+        )
 
     def release(self, session_id: str) -> bool:
         """Drop a session. Returns True if the screen needs redrawing."""
@@ -179,6 +216,10 @@ class SessionTable:
         return True
 
     # -- internals -------------------------------------------------------
+
+    @staticmethod
+    def _attention_changed(old_state: str, new_state: str) -> bool:
+        return (old_state in ATTENTION_STATES) != (new_state in ATTENTION_STATES)
 
     def _is_visible(self, session_id: str) -> bool:
         start = self.page * self.page_size

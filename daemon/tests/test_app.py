@@ -106,7 +106,9 @@ def test_fifth_session_opens_a_second_page(client, deck):
 def test_session_end_reflows_the_screen(client, deck):
     start(client, *"abcde")
     post(client, session_id="e", hook_event_name="SessionEnd")
-    assert deck.link.last_view() == {"t": "view", "tiles": 4, "page": 0, "pages": 1}
+    assert deck.link.last_view() == {
+        "t": "view", "tiles": 4, "page": 0, "pages": 1, "attn": [0],
+    }
 
 
 # -- swiping -------------------------------------------------------------
@@ -115,7 +117,9 @@ def test_session_end_reflows_the_screen(client, deck):
 def test_swipe_shows_the_next_page(client, deck):
     start(client, *"abcde")
     deck.handle_device_message({"t": "swipe", "d": 1})
-    assert deck.link.last_view() == {"t": "view", "tiles": 1, "page": 1, "pages": 2}
+    assert deck.link.last_view() == {
+        "t": "view", "tiles": 1, "page": 1, "pages": 2, "attn": [0, 0],
+    }
     assert [label for _, _, label in deck.link.last_screen()] == ["e"]
 
 
@@ -144,9 +148,17 @@ def test_bad_swipe_is_ignored(client, deck):
 def test_offscreen_session_does_not_redraw_the_screen(client, deck):
     start(client, *"abcde")
     deck.link.sent.clear()
-    # "e" is on page 2; we are on page 1
-    post(client, session_id="e", hook_event_name="Notification", source="permission_prompt")
+    # "e" is on page 2 and this change is not attention-worthy, so nothing on
+    # screen -- tiles or dots -- depends on it.
+    post(client, session_id="e", hook_event_name="Stop")
     assert deck.link.sent == []
+
+
+def test_offscreen_session_needing_attention_lights_its_page_dot(client, deck):
+    start(client, *"abcde")
+    deck.link.sent.clear()
+    post(client, session_id="e", hook_event_name="Notification", source="permission_prompt")
+    assert deck.link.last_view()["attn"] == [0, 1]
 
 
 def test_offscreen_session_is_logged_as_offscreen(client, deck, caplog):

@@ -128,9 +128,10 @@ def test_releasing_the_last_session_on_a_page_pulls_you_back():
 
 
 def test_offscreen_state_change_needs_no_redraw():
+    # Off-screen and not attention-worthy: nothing on screen depends on it.
     t = SessionTable(page_size=4)
     start(t, *"abcde")  # "e" is on page 2, we are on page 1
-    assert t.apply(ev("e", "Notification", "permission_prompt")) is False
+    assert t.apply(ev("e", "Stop")) is False
 
 
 def test_visible_state_change_needs_a_redraw():
@@ -180,7 +181,9 @@ def test_page_size_must_be_positive():
 def test_view_wire_shapes():
     t = SessionTable(page_size=4)
     start(t, *"abcde")
-    assert t.view().to_wire() == {"t": "view", "tiles": 4, "page": 0, "pages": 2}
+    assert t.view().to_wire() == {
+        "t": "view", "tiles": 4, "page": 0, "pages": 2, "attn": [0, 0],
+    }
     assert t.view().slots[0].to_wire() == {
         "t": "slot", "i": 0, "agent": "claude", "state": WORKING,
         "reason": None, "label": "a",
@@ -192,3 +195,46 @@ def test_tiles_are_indexed_by_screen_position_not_session():
     start(t, *"abcde")
     t.turn_page(1)
     assert t.view().slots[0].i == 0  # "e" is the first tile on page 2
+
+
+# -- attention dots ------------------------------------------------------
+
+
+def test_attention_marks_the_page_holding_a_waiting_session():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    t.apply(ev("e", "Notification", "permission_prompt"))  # page 2
+    assert t.attention_by_page() == [0, 1]
+    assert t.view().attn == [0, 1]
+
+
+def test_attention_clears_when_the_session_moves_on():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    t.apply(ev("e", "Notification", "permission_prompt"))
+    assert t.attention_by_page() == [0, 1]
+    t.apply(ev("e", "PreToolUse"))
+    assert t.attention_by_page() == [0, 0]
+
+
+def test_offscreen_attention_change_forces_a_redraw():
+    # The tile did not change -- the dot did. Without this the dot lies.
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    assert t.apply(ev("e", "Notification", "permission_prompt")) is True
+
+
+def test_offscreen_change_without_attention_still_needs_no_redraw():
+    t = SessionTable(page_size=4)
+    start(t, *"abcde")
+    assert t.apply(ev("e", "Stop")) is False
+
+
+def test_attention_has_one_entry_per_page():
+    t = SessionTable(page_size=2)
+    start(t, *"abcde")
+    assert len(t.attention_by_page()) == t.pages == 3
+
+
+def test_empty_table_has_no_attention():
+    assert SessionTable().view().attn == [0]
