@@ -38,7 +38,7 @@ Agents ──hooks (curl)──► agentdeckd (127.0.0.1) ──USB CDC (JSON li
 5. **Test the daemon.** `.venv/bin/python -m pytest` — must be green, no hardware needed.
 6. **Run it.**
    ```sh
-   export AGENTDECK_DEVICE=/dev/tty.usbmodem101   # from step 3
+   # AGENTDECK_DEVICE is optional -- the deck is found by USB vendor id
    cd daemon && .venv/bin/agentdeckd
    ```
    Check it: `curl -s localhost:8787/healthz` → `{"ok":true,"device":true}`.
@@ -58,7 +58,7 @@ Full hardware checklist: `MANUAL-TEST.md`.
 |---------|---------|---------|
 | `AGENTDECK_DEVICE` | *(required)* | serial port of the deck |
 | `AGENTDECK_HTTP_PORT` | `8787` | loopback HTTP port |
-| `AGENTDECK_SLOTS` | `4` | tiles on screen; must match `SLOT_COUNT` in the firmware |
+| `AGENTDECK_SLOTS` | `4` | initial tile count; the device corrects it via `hello` |
 | `AGENTDECK_BRIGHTNESS` | `30` | backlight %, capped at 30 by the firmware |
 | `AGENTDECK_LOG` | `INFO` | log level |
 | `AGENTDECK_URL` | `http://127.0.0.1:8787/claude` | read by `deck.sh` |

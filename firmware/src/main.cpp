@@ -110,6 +110,7 @@ static void sendHello() {
   doc["fw"] = FW_VERSION;
   doc["display"] = displayOk;  // so a dead panel is visible in the daemon log
   doc["up_ms"] = millis();     // a reboot resets this; a spurious hello does not
+  doc["slots"] = SLOT_COUNT;   // the daemon sizes its table from this
   sendLine(doc);
 }
 
@@ -341,6 +342,10 @@ static void handleMessage(const JsonDocument &doc) {
     JsonDocument out;
     out["t"] = "pong";
     sendLine(out);
+  } else if (!strcmp(t, "whoami")) {
+    // The daemon asks on connect: `hello` is otherwise only sent at boot, so a
+    // daemon started later (launchd) would never learn the slot count.
+    sendHello();
   }
   // unknown "t": ignored on purpose
 }

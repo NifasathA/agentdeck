@@ -52,20 +52,46 @@ light on USB power, not a lamp.
 {"t":"ping"}
 ```
 
-Device replies `{"t":"pong"}`.
+Device replies `{"t":"pong"}`. The daemon sends this every **5 seconds**; the
+device treats **30 seconds** of total silence as "the daemon is gone" and says
+so on screen, rather than leaving stale state up looking calm.
+
+### `whoami` — ask the device to identify itself
+
+```json
+{"t":"whoami"}
+```
+
+Device replies with a fresh `hello`. Sent **once per connect, and never from
+resync**: `hello` triggers a resync, so asking from inside resync ping-pongs
+forever. Needed because `hello` is otherwise only sent at boot, and a daemon
+started later (launchd) would never learn the slot count.
 
 ---
 
 ## Device → daemon
 
-### `hello` — emitted once on boot, and in reply to `ping` losses
+### `hello` — emitted once on boot, and in reply to `whoami`
 
 ```json
-{"t":"hello","fw":"0.1.0"}
+{"t":"hello","fw":"0.1.0","display":true,"slots":4,"up_ms":156200}
 ```
+
+| field     | meaning |
+|-----------|---------|
+| `fw`      | firmware version |
+| `display` | did the panel initialise? `false` means a dead screen, which is otherwise invisible |
+| `slots`   | how many tiles the device physically has. **The daemon resizes its table to this** — the device is the authority, or slots past the configured end vanish with no symptom |
+| `up_ms`   | uptime. A reboot resets it; use it to tell a real restart from a spurious hello |
 
 The daemon treats `hello` as "the device just came up and has forgotten
 everything" and re-sends every slot it owns.
+
+`hello` is a **boot announcement only** — the firmware does not try to detect
+the host attaching, because on this board's USB-Serial/JTAG peripheral
+`(bool)Serial` flickers about every 145s, which produced hundreds of phantom
+"reboots". The daemon resyncs when *it* connects, which is the event that
+actually matters.
 
 ### `key`
 

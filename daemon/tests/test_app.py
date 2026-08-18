@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from agentdeckd.app import Deck, create_app
 from agentdeckd.sessions import SessionTable
+from agentdeckd.state import HookEvent
 
 
 class RecordingLink:
@@ -164,6 +165,50 @@ def test_freed_tile_goes_to_a_waiting_session_with_its_state(client, deck):
 def test_session_end_for_unknown_session_is_harmless(client4, deck4):
     post(client4, session_id="ghost", hook_event_name="SessionEnd")
     assert deck4.link.sent == []
+
+
+def test_hello_resizes_the_table_to_the_devices_slot_count(client, deck, caplog):
+    # Configured for 1, device reports 4. The device wins -- otherwise tiles
+    # past the configured end sit dark with no symptom to notice.
+    post(client, session_id="s1", hook_event_name="SessionStart")
+    post(client, session_id="s2", hook_event_name="SessionStart")
+    assert deck.table.slot_of("s2") is None
+    with caplog.at_level("INFO"):
+        deck.handle_device_message({"t": "hello", "fw": "0.1.0", "slots": 4})
+    assert deck.table.capacity == 4
+    assert deck.table.slot_of("s2") == 1
+    assert "capacity now 4" in caplog.text
+
+
+def test_shrinking_capacity_evicts_the_newest_sessions(deck4):
+    for sid in ("a", "b", "c", "d"):
+        deck4.handle_hook(HookEvent(agent="claude", session_id=sid, event="SessionStart"))
+    deck4.handle_device_message({"t": "hello", "slots": 2})
+    assert [deck4.table.slot_of(s) for s in ("a", "b", "c", "d")] == [0, 1, None, None]
+
+
+def test_hello_without_slots_leaves_capacity_alone(deck4):
+    deck4.handle_device_message({"t": "hello", "fw": "0.1.0"})
+    assert deck4.table.capacity == 4
+
+
+def test_hello_with_nonsense_slots_is_ignored(deck4):
+    for bad in (0, -1, "four", None, 2.5):
+        deck4.handle_device_message({"t": "hello", "slots": bad})
+        assert deck4.table.capacity == 4
+
+
+def test_hello_does_not_ask_whoami_again(client, deck):
+    # whoami is answered with hello, and hello resyncs. If resync asked whoami
+    # the two would ping-pong forever -- which they did, at ~300 messages/sec.
+    deck.handle_device_message({"t": "hello", "fw": "0.1.0", "slots": 4})
+    assert {"t": "whoami"} not in deck.link.sent
+
+
+def test_on_connect_asks_whoami_exactly_once(deck):
+    deck.on_connect()
+    assert deck.link.sent.count({"t": "whoami"}) == 1
+    assert deck.link.sent[0] == {"t": "whoami"}
 
 
 def test_unknown_device_message_is_ignored(deck):

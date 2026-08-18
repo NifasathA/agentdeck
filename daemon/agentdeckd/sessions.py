@@ -95,6 +95,22 @@ class SessionTable:
                 )
         return out
 
+    def set_capacity(self, capacity: int) -> bool:
+        """Resize the grid. Returns True if anything changed.
+
+        Slots are reassigned in arrival order, so the longest-running sessions
+        keep the screen and the overflow is deterministic rather than whatever
+        the previous assignment happened to be.
+        """
+        if capacity < 1:
+            raise ValueError("capacity must be >= 1")
+        if capacity == self.capacity:
+            return False
+        self.capacity = capacity
+        for index, session_id in enumerate(self._order):
+            self._sessions[session_id].slot = index if index < capacity else None
+        return True
+
     # -- mutation --------------------------------------------------------
 
     def apply(self, event: HookEvent) -> Optional[SlotUpdate]:

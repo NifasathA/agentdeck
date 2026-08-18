@@ -25,6 +25,17 @@ slot, each captioned with its session's label. Default capacity is 4.
 This is Phase 1 work (`CLAUDE.md` §8) entered deliberately, not by accident.
 Still Phase 1 and not done: the encoder, per-tile touch input, and focus-on-press.
 
+### The device is the authority on slot count
+`SLOT_COUNT` in firmware and `AGENTDECK_SLOTS` in the daemon had to agree, with
+nothing enforcing it — set the daemon to 9 without reflashing and slots 4-8 sit
+dark with no symptom. `hello` now carries `slots`, the daemon resizes its table
+to match, and `whoami` lets it ask on connect rather than only hearing it at boot.
+
+Sharp edge worth remembering: `whoami` is answered with `hello`, and `hello`
+triggers a resync — so asking from inside resync ping-pongs forever. It did,
+at roughly 300 messages/sec, until `whoami` moved to connect-only. There is a
+test pinning that shut.
+
 ### Labels are the project directory name
 `sessions.py` derives the label from each hook's `cwd` basename, which is what
 actually distinguishes concurrent sessions in practice. The firmware truncates

@@ -82,6 +82,16 @@ class Deck:
         self.link.send(wire)
         return wire
 
+    def on_connect(self) -> None:
+        """Called once per link establishment.
+
+        `whoami` lives here and NOT in resync(): the device answers it with
+        `hello`, and hello triggers a resync, so asking from inside resync is an
+        infinite loop.
+        """
+        self.link.send({"t": "whoami"})
+        self.resync()
+
     def resync(self) -> None:
         """Push config and every slot. Safe to call repeatedly."""
         self.link.send({"t": "cfg", "brightness": self.brightness})
@@ -94,11 +104,20 @@ class Deck:
         kind = message.get("t")
         if kind == "hello":
             log.info(
-                "device hello: fw=%s display=%s up=%ss -- resyncing slots",
+                "device hello: fw=%s display=%s slots=%s up=%ss -- resyncing",
                 message.get("fw"),
                 message.get("display"),
+                message.get("slots"),
                 round((message.get("up_ms") or 0) / 1000, 1),
             )
+            # The device knows how many tiles it physically has; trust it over
+            # our configuration, or slots past the end vanish with no symptom.
+            slots = message.get("slots")
+            if isinstance(slots, int) and slots >= 1:
+                with self._lock:
+                    changed = self.table.set_capacity(slots)
+                if changed:
+                    log.info("capacity now %d to match the device", slots)
             self.resync()
         elif kind == "key":
             # Phase 0: keys are observed only. Focus/act lands in Phase 1.
@@ -173,7 +192,7 @@ def build_default_deck() -> Deck:
     link = SerialLink(
         open_port=lambda: open_serial_port(device),
         on_message=lambda msg: deck_holder["deck"].handle_device_message(msg),
-        on_connect=lambda: deck_holder["deck"].resync(),
+        on_connect=lambda: deck_holder["deck"].on_connect(),
     )
     deck = Deck(link=link, table=table, brightness=brightness)
     deck_holder["deck"] = deck
