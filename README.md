@@ -81,19 +81,57 @@ something unread is always safe.
 timeout, a garbled reply -- every one of those falls back to the ordinary
 terminal prompt. Silence is never consent.
 
-Three timeouts sit in a chain and must stay in this order, or the deck will
-offer buttons for a request nobody is listening to any more:
+### How long a session waits
+
+By default a blocked session waits **120 seconds** for your thumb before
+falling back to the terminal prompt. That is long enough to walk back to the
+desk, and short enough that a session you have forgotten about does not sit
+frozen forever.
+
+It costs what it sounds like: a permission request nobody answers stalls that
+session for two minutes. If you often run sessions you are not watching, turn
+it down — or install the approval hook only in the projects where you want it,
+and leave the rest on the ordinary prompt.
+
+**To change it**, set `AGENTDECK_APPROVE_WAIT` (seconds) in the launchd plist:
+
+```xml
+<key>EnvironmentVariables</key>
+<dict>
+    <key>AGENTDECK_APPROVE_WAIT</key>
+    <string>30</string>
+</dict>
+```
+
+then `launchctl unload` and `load` the plist. Or run the daemon by hand with
+`AGENTDECK_APPROVE_WAIT=30 .venv/bin/agentdeckd`.
+
+Two other timeouts bound it, and **you do not have to keep them in sync** — the
+hook tells the daemon how long it is prepared to wait, and the daemon always
+answers with a few seconds to spare:
 
 | what | where | default |
 |------|-------|---------|
-| daemon holds the request | `AGENTDECK_APPROVE_WAIT` | 120s |
+| the daemon holds the request | `AGENTDECK_APPROVE_WAIT` | 120s |
 | the hook's `curl` gives up | `AGENTDECK_APPROVE_TIMEOUT` in `approve.sh` | 130s |
-| Claude Code kills the hook | `timeout` in `settings.sample.json` | 140s |
+| Claude Code kills the hook | `timeout` in your `settings.json` | 140s |
 
-The session waits for you rather than expiring on its own. Claude Code's hook
-timeout is the hard ceiling -- a killed hook does not block the call -- and
-past it the question simply moves to the terminal prompt, which still waits for
-you. Nothing in this chain ever approves on your behalf.
+So raising `AGENTDECK_APPROVE_WAIT` past 130 does nothing on its own: the
+daemon clamps itself to just under whatever the hook allows, and logs that it
+did. To genuinely wait longer, raise `AGENTDECK_APPROVE_TIMEOUT` and the hook
+`timeout` too — Claude Code's hook timeout is the hard ceiling, and past it the
+question simply moves to the terminal prompt, which also waits for you.
+
+**Nothing in this chain ever approves on your behalf.** Every path that is not
+an explicit human "allow" ends up at the terminal prompt you would have seen
+anyway.
+
+### Only asking on some projects
+
+The approval hook is wired in `~/.claude/settings.json`, so it applies to every
+session. To limit it, remove the `PermissionRequest` block from there and put it
+in a project's `.claude/settings.json` instead. Status tiles keep working
+everywhere; only the deck approvals become project-scoped.
 
 ## Failure behaviour
 

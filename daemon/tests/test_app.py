@@ -340,3 +340,47 @@ def test_back_returns_to_the_grid(client, deck):
     deck.handle_device_message({"t": "back"})
     assert deck.detail_session is None
     assert deck.link.views() != []
+
+
+# -- the approval timeout chain enforces itself --------------------------
+
+
+def approve(client, wait=None, session="s1", command="rm -rf /tmp/x"):
+    url = "/decision" + (f"?wait={wait}" if wait else "")
+    return client.post(url, json={
+        "session_id": session, "hook_event_name": "PermissionRequest",
+        "cwd": "/x/proj", "tool_name": "Bash", "tool_input": {"command": command},
+    })
+
+
+def test_daemon_holds_for_less_than_the_caller_will_wait(client, deck):
+    # The caller waits 3s, so the daemon must answer inside that, whatever it
+    # is configured for -- otherwise the deck offers buttons to nobody.
+    deck.broker.wait_s = 600
+    import time
+    started = time.monotonic()
+    r = approve(client, wait=3)
+    elapsed = time.monotonic() - started
+    assert r.json()["decision"] == "escalate"
+    assert elapsed < 3, f"held {elapsed:.1f}s, longer than the caller waits"
+
+
+def test_a_shorter_configured_wait_still_wins(client, deck):
+    deck.broker.wait_s = 0.05
+    r = approve(client, wait=600)
+    assert r.json()["decision"] == "escalate"
+
+
+def test_a_bogus_wait_is_ignored(client, deck):
+    deck.broker.wait_s = 0.05
+    assert approve(client, wait="soon").json()["decision"] == "escalate"
+
+
+def test_no_deck_means_no_waiting_at_all(client, deck):
+    deck.link.connected = False
+    try:
+        r = approve(client, wait=600)
+        assert r.json()["decision"] == "escalate"
+        assert "not connected" in r.json()["reason"]
+    finally:
+        deck.link.connected = True

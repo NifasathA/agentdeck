@@ -16,8 +16,10 @@
 set -u
 
 URL="${AGENTDECK_DECISION_URL:-http://127.0.0.1:8787/decision}"
-# Slightly longer than the daemon's own wait, so the daemon is what times out
-# and we get its considered answer rather than cutting it off.
+# How long we are prepared to wait. Sent to the daemon as `wait` so it can hold
+# the request for slightly less than this: the daemon must be the one that
+# gives up first, or the deck keeps offering buttons for a request nobody is
+# listening to any more. The daemon enforces that, so these two cannot drift.
 MAX_WAIT="${AGENTDECK_APPROVE_TIMEOUT:-130}"
 
 payload=$(cat 2>/dev/null) || exit 0
@@ -35,7 +37,7 @@ tty=$(printf '%s' "$tty" | tr -cd 'A-Za-z0-9._/-')
 response=$(printf '%s' "$payload" | curl -s \
   --max-time "$MAX_WAIT" --connect-timeout 1 \
   -X POST -H 'Content-Type: application/json' \
-  --data-binary @- "$URL?tty=$tty&term=$term" 2>/dev/null) || exit 0
+  --data-binary @- "$URL?tty=$tty&term=$term&wait=$MAX_WAIT" 2>/dev/null) || exit 0
 
 # Only two answers are actionable, and both must be exact. Anything else --
 # including an empty response, "escalate", or garbage -- falls through to the

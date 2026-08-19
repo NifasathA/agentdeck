@@ -49,6 +49,8 @@ MAX_BRIGHTNESS = 30  # firmware clamps too; this is the daemon-side promise
 # "ask in the terminal" -- but it does freeze the session, which is why the
 # deck shows it in amber the entire time.
 DEFAULT_APPROVE_WAIT_S = 120.0
+# Held back from the caller's own timeout, so the daemon always answers first.
+CLIENT_WAIT_MARGIN_S = 5.0
 
 
 class Deck:
@@ -328,6 +330,23 @@ def create_app(deck: Deck, start_link: bool = True) -> FastAPI:
             )
         )
 
+        # The caller tells us how long it will wait. Hold the request for less
+        # than that, always: if the daemon outlives the hook's curl, the deck
+        # goes on offering ALLOW/DENY for a request nobody is listening to, and
+        # pressing ALLOW flashes success while the tool has already escalated.
+        # Enforced here rather than left to three numbers staying in sync.
+        wait_s = deck.broker.wait_s
+        client_wait = request.query_params.get("wait")
+        if client_wait:
+            try:
+                margin = max(1.0, float(client_wait) - CLIENT_WAIT_MARGIN_S)
+                if margin < wait_s:
+                    log.info("holding %.0fs, not %.0fs: the caller waits %ss",
+                             margin, wait_s, client_wait)
+                wait_s = min(wait_s, margin)
+            except ValueError:
+                log.debug("ignoring bad wait=%r", client_wait)
+
         pending = deck.broker.open(session_id, tool, body, cwd, can_approve)
         log.info(
             "approval %s: %s %s (%s)",
@@ -336,7 +355,7 @@ def create_app(deck: Deck, start_link: bool = True) -> FastAPI:
         )
         deck.show_detail(session_id)
         try:
-            decision = pending.wait(deck.broker.wait_s)
+            decision = pending.wait(wait_s)
         finally:
             deck.broker.close(pending.id)
             if deck.detail_session == session_id:
