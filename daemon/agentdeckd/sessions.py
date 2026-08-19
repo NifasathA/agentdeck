@@ -136,6 +136,32 @@ class SessionTable:
             for p in range(self.pages)
         ]
 
+    @staticmethod
+    def _distinct_labels(sessions: List[Session]) -> List[str]:
+        """Labels that tell the tiles apart.
+
+        Two sessions in one project would otherwise render identically, which
+        makes the deck actively misleading: you cannot tell which tile is which
+        session, and tapping picks one of them at random as far as you can see.
+        Qualify with the parent directory first, and fall back to a fragment of
+        the session id when even that matches.
+        """
+        base = [(s.label or "") for s in sessions]
+        out = list(base)
+        for i, session in enumerate(sessions):
+            if base.count(base[i]) < 2:
+                continue
+            parent = os.path.basename(os.path.dirname((session.cwd or "").rstrip("/")))
+            out[i] = f"{parent}/{base[i]}" if parent else base[i]
+        # Still ambiguous means the same directory twice: nothing about the
+        # project can separate them, so use the session itself. Count from a
+        # snapshot -- renaming one entry in place makes the next look unique.
+        still_clashing = {label for label in out if out.count(label) > 1}
+        for i, session in enumerate(sessions):
+            if out[i] in still_clashing:
+                out[i] = f"{base[i]}#{session.session_id[:3]}"
+        return out
+
     def view(self) -> View:
         """The full description of the current screen."""
         on_page = self.sessions_on_page()
@@ -146,8 +172,9 @@ class SessionTable:
                 tiles=1, page=0, pages=1,
                 slots=[SlotUpdate(i=0, agent="generic", state=IDLE)], attn=[0],
             )
+        labels = self._distinct_labels(on_page)
         slots = [
-            SlotUpdate(i=i, agent=s.agent, state=s.state, reason=s.reason, label=s.label)
+            SlotUpdate(i=i, agent=s.agent, state=s.state, reason=s.reason, label=labels[i])
             for i, s in enumerate(on_page)
         ]
         return View(

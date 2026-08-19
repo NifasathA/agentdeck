@@ -238,3 +238,39 @@ def test_attention_has_one_entry_per_page():
 
 def test_empty_table_has_no_attention():
     assert SessionTable().view().attn == [0]
+
+
+# -- telling identical projects apart ------------------------------------
+
+
+def test_two_sessions_in_one_project_get_distinct_labels():
+    t = SessionTable()
+    t.apply(ev("a", "SessionStart", cwd="/Users/x/code/agentdeck"))
+    t.apply(ev("b", "SessionStart", cwd="/Users/x/other/agentdeck"))
+    labels = [s.label for s in t.view().slots]
+    assert labels == ["code/agentdeck", "other/agentdeck"]
+
+
+def test_two_sessions_in_the_very_same_directory_fall_back_to_the_id():
+    t = SessionTable()
+    t.apply(ev("aaa111", "SessionStart", cwd="/Users/x/code/agentdeck"))
+    t.apply(ev("bbb222", "SessionStart", cwd="/Users/x/code/agentdeck"))
+    labels = [s.label for s in t.view().slots]
+    assert labels == ["agentdeck#aaa", "agentdeck#bbb"]
+    assert len(set(labels)) == 2
+
+
+def test_unique_projects_keep_their_plain_names():
+    t = SessionTable()
+    t.apply(ev("a", "SessionStart", cwd="/x/agentdeck"))
+    t.apply(ev("b", "SessionStart", cwd="/x/bestresume"))
+    assert [s.label for s in t.view().slots] == ["agentdeck", "bestresume"]
+
+
+def test_disambiguation_is_per_page():
+    # Only what is on screen together needs telling apart.
+    t = SessionTable(page_size=2)
+    t.apply(ev("a", "SessionStart", cwd="/x/one/proj"))
+    t.apply(ev("b", "SessionStart", cwd="/x/two/other"))
+    t.apply(ev("c", "SessionStart", cwd="/x/three/proj"))
+    assert [s.label for s in t.view().slots] == ["proj", "other"]
