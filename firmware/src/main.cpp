@@ -100,6 +100,8 @@ static const uint8_t MAX_DOTS = 12;  // beyond this the dots stop being readable
 #define DETAIL_TEXT_MAX 24
 #define DETAIL_ID_MAX 12
 static const uint8_t BODY_COLS = 38;   // 6px glyphs at text size 1, with margins
+static const uint8_t COLS_BIG = 19;    // the same at text size 2
+static const int16_t LINE_BIG = 20;
 static const int16_t BUTTON_H = 46;
 
 static State slots[SLOT_COUNT];
@@ -122,6 +124,7 @@ static char detailLabel[DETAIL_TEXT_MAX];
 static char detailTool[DETAIL_TEXT_MAX];
 static char detailCwd[BODY_COLS + 2];
 static char detailBody[DETAIL_BODY_MAX];
+static char detailPrompt[128];
 static char detailId[DETAIL_ID_MAX];
 static State detailState = ST_IDLE;
 static uint8_t detailActions = 0;  // 0 none, 1 deny only, 2 approve and deny
@@ -401,7 +404,9 @@ static void drawSelection(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t b
 
 // Word-wrapped body text. Long unbroken tokens (paths, URLs) are hard-split
 // rather than allowed to run off the edge.
-static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY) {
+static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY,
+                           uint8_t size, uint8_t cols, int16_t lineH) {
+  gfx->setTextSize(size);
   char line[BODY_COLS + 1];
   size_t len = 0;
   for (const char *p = text; *p && y < maxY; p++) {
@@ -409,7 +414,7 @@ static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY)
     if (!newline) {
       line[len++] = *p;
     }
-    bool full = (len >= BODY_COLS);
+    bool full = (len >= cols);
     if (newline || full || *(p + 1) == '\0') {
       // Back up to the last space so words stay whole, if there is one.
       size_t cut = len;
@@ -422,7 +427,7 @@ static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY)
       line[cut] = '\0';
       gfx->setCursor(x, y);
       gfx->print(line);
-      y += 10;
+      y += lineH;
       line[cut] = saved;
       // Carry over anything we backed up past.
       size_t carry = len - cut;
@@ -447,26 +452,44 @@ static void renderDetail() {
 
   // Header carries the state colour, so the reason you are here stays visible.
   uint16_t accent = colorFor(detailState, millis());
-  gfx->fillRect(0, 0, SCREEN_W, 26, accent);
+  gfx->fillRect(0, 0, SCREEN_W, 30, accent);
   gfx->setTextSize(2);
   gfx->setTextColor(textColorFor(accent));
-  gfx->setCursor(4, 5);
+  gfx->setCursor(4, 7);
   gfx->print(detailLabel);
 
-  gfx->setTextSize(1);
-  gfx->setTextColor(gfx->color565(150, 150, 160));
-  gfx->setCursor(4, 32);
-  gfx->print(detailCwd);
+  int16_t y = 38;
+
+  // What the human asked for, in their own words. Large, because this is the
+  // line that answers "what is this session even doing".
+  if (detailPrompt[0]) {
+    gfx->setTextColor(gfx->color565(190, 205, 255));
+    y = drawWrapped(detailPrompt, 4, y, 92, 2, COLS_BIG, LINE_BIG);
+    y += 4;
+  }
 
   if (detailTool[0]) {
-    gfx->setTextColor(gfx->color565(220, 220, 230));
-    gfx->setCursor(4, 46);
+    gfx->setTextSize(1);
+    gfx->setTextColor(gfx->color565(150, 150, 160));
+    gfx->setCursor(4, y);
     gfx->print(detailTool);
+    y += 12;
   }
 
   gfx->setTextColor(WHITE);
   int16_t bodyBottom = detailActions ? SCREEN_H - BUTTON_H - 4 : SCREEN_H - 4;
-  drawWrapped(detailBody, 4, 60, bodyBottom);
+
+  // Big text where it fits, small where it must. Shrinking rather than
+  // truncating matters: you have to be able to read the whole command to
+  // approve it, and a half-shown command is the one thing this screen must
+  // never present as approvable.
+  int16_t lines = (bodyBottom - y) / LINE_BIG;
+  bool fitsBig = (int16_t)strlen(detailBody) <= (int16_t)(COLS_BIG * lines);
+  if (fitsBig) {
+    drawWrapped(detailBody, 4, y, bodyBottom, 2, COLS_BIG, LINE_BIG);
+  } else {
+    drawWrapped(detailBody, 4, y, bodyBottom, 1, BODY_COLS, 10);
+  }
 
   if (!detailActions) return;
 
@@ -880,6 +903,8 @@ static void handleMessage(const JsonDocument &doc) {
     detailCwd[sizeof(detailCwd) - 1] = '\0';
     strncpy(detailBody, doc["body"] | "", sizeof(detailBody) - 1);
     detailBody[sizeof(detailBody) - 1] = '\0';
+    strncpy(detailPrompt, doc["prompt"] | "", sizeof(detailPrompt) - 1);
+    detailPrompt[sizeof(detailPrompt) - 1] = '\0';
     strncpy(detailId, doc["id"] | "", sizeof(detailId) - 1);
     detailId[sizeof(detailId) - 1] = '\0';
     const char *st = doc["state"];

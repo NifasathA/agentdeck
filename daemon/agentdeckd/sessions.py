@@ -80,6 +80,7 @@ class Session:
     term: Optional[str] = None
     last_tool: Optional[str] = None
     last_tool_text: Optional[str] = None
+    last_prompt: Optional[str] = None
 
 
 def _label_for(event: HookEvent) -> Optional[str]:
@@ -180,6 +181,8 @@ class SessionTable:
         if event.tool:
             session.last_tool = event.tool
             session.last_tool_text = event.tool_text
+        if event.prompt:
+            session.last_prompt = event.prompt
         session.cwd = event.cwd or session.cwd
         session.tty = event.tty or session.tty
         session.term = event.term or session.term

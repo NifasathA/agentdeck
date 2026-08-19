@@ -18,7 +18,7 @@ set -u
 URL="${AGENTDECK_DECISION_URL:-http://127.0.0.1:8787/decision}"
 # Slightly longer than the daemon's own wait, so the daemon is what times out
 # and we get its considered answer rather than cutting it off.
-MAX_WAIT="${AGENTDECK_APPROVE_TIMEOUT:-30}"
+MAX_WAIT="${AGENTDECK_APPROVE_TIMEOUT:-130}"
 
 payload=$(cat 2>/dev/null) || exit 0
 [ -n "$payload" ] || exit 0

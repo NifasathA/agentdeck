@@ -44,6 +44,18 @@ def fits_on_screen(text: str) -> bool:
     return len(text) <= MAX_APPROVE_CHARS
 
 
+# The opening words of a prompt almost always identify the task, and the panel
+# is small: better a readable fragment than a wall of tiny text.
+PROMPT_CHARS = 76
+
+
+def clean_prompt(prompt: Optional[str]) -> str:
+    """One line of the user's own words. Newlines and runs of space collapse."""
+    if not prompt:
+        return ""
+    return " ".join(prompt.split())[:PROMPT_CHARS]
+
+
 def detail_message(
     label: Optional[str],
     state: str,
@@ -52,6 +64,7 @@ def detail_message(
     cwd: Optional[str] = None,
     actions: str = "none",
     pending_id: Optional[str] = None,
+    prompt: Optional[str] = None,
 ) -> Dict[str, Any]:
     """The `detail` wire message.
 
@@ -64,6 +77,7 @@ def detail_message(
         "state": state,
         "tool": (tool or "")[:20],
         "cwd": (cwd or "")[:LINE_CHARS],
+        "prompt": clean_prompt(prompt),
         "body": body[:BODY_CHARS],
         "actions": actions,
         "id": pending_id or "",

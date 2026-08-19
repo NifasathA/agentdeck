@@ -46,7 +46,7 @@
     "PermissionRequest": [
       {
         "hooks": [
-          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/approve.sh", "timeout": 60 }
+          { "type": "command", "command": "ABSOLUTE_PATH/agentdeck/hooks/claude/approve.sh", "timeout": 140 }
         ]
       }
     ],

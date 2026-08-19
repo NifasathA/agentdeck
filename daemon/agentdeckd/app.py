@@ -34,7 +34,7 @@ MAX_BRIGHTNESS = 30  # firmware clamps too; this is the daemon-side promise
 #
 # Three timeouts sit in a chain and MUST stay in this order:
 #
-#   daemon wait (25s)  <  hook curl (30s)  <  Claude Code hook timeout (60s)
+#   daemon wait (120s)  <  hook curl (130s)  <  Claude Code hook timeout (140s)
 #
 # The daemon has to give up first. If it outlives the hook's curl, the deck
 # goes on showing ALLOW/DENY for a request nobody is listening to any more --
@@ -42,7 +42,13 @@ MAX_BRIGHTNESS = 30  # firmware clamps too; this is the daemon-side promise
 # the terminal. Raising this without raising the other two reintroduces exactly
 # that. See AGENTDECK_APPROVE_TIMEOUT in hooks/claude/approve.sh and `timeout`
 # in hooks/claude/settings.sample.json.
-DEFAULT_APPROVE_WAIT_S = 25.0
+# Two minutes: long enough to walk back to the desk, short enough that a
+# session you have forgotten about does not sit frozen indefinitely.
+#
+# A long wait is not a safety risk -- the fallback was never "approve", it is
+# "ask in the terminal" -- but it does freeze the session, which is why the
+# deck shows it in amber the entire time.
+DEFAULT_APPROVE_WAIT_S = 120.0
 
 
 class Deck:
@@ -139,6 +145,7 @@ class Deck:
                 cwd=session.cwd,
                 actions=actions_offered,
                 pending_id=pending_id,
+                prompt=session.last_prompt,
             )
         )
         return True
@@ -268,6 +275,7 @@ def _hook_event(
         tool_text=detail_mod.summarize_tool(
             payload.get("tool_name"), payload.get("tool_input")
         ) or None,
+        prompt=payload.get("prompt") if isinstance(payload.get("prompt"), str) else None,
     )
 
 

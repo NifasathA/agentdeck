@@ -61,7 +61,7 @@ Full hardware checklist: `MANUAL-TEST.md`.
 | `AGENTDECK_SLOTS` | `4` | initial tile count; the device corrects it via `hello` |
 | `AGENTDECK_BRIGHTNESS` | `30` | backlight %, capped at 30 by the firmware |
 | `AGENTDECK_LOG` | `INFO` | log level |
-| `AGENTDECK_APPROVE_WAIT` | `25` | seconds a blocked session waits for a thumb on the deck |
+| `AGENTDECK_APPROVE_WAIT` | `120` | seconds a blocked session waits for a thumb on the deck |
 | `AGENTDECK_URL` | `http://127.0.0.1:8787/claude` | read by `deck.sh` |
 
 The daemon binds `127.0.0.1` only and has no auth, by design: the only caller is
@@ -86,9 +86,14 @@ offer buttons for a request nobody is listening to any more:
 
 | what | where | default |
 |------|-------|---------|
-| daemon holds the request | `AGENTDECK_APPROVE_WAIT` | 25s |
-| the hook's `curl` gives up | `AGENTDECK_APPROVE_TIMEOUT` in `approve.sh` | 30s |
-| Claude Code kills the hook | `timeout` in `settings.sample.json` | 60s |
+| daemon holds the request | `AGENTDECK_APPROVE_WAIT` | 120s |
+| the hook's `curl` gives up | `AGENTDECK_APPROVE_TIMEOUT` in `approve.sh` | 130s |
+| Claude Code kills the hook | `timeout` in `settings.sample.json` | 140s |
+
+The session waits for you rather than expiring on its own. Claude Code's hook
+timeout is the hard ceiling -- a killed hook does not block the call -- and
+past it the question simply moves to the terminal prompt, which still waits for
+you. Nothing in this chain ever approves on your behalf.
 
 ## Failure behaviour
 

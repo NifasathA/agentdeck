@@ -42,6 +42,9 @@ class HookEvent:
     # What the session is doing, for the detail screen.
     tool: Optional[str] = None
     tool_text: Optional[str] = None
+    # The user's own words for what this session is doing. Exact, free, and
+    # incapable of inventing anything -- unlike a generated summary.
+    prompt: Optional[str] = None
 
 
 def next_state(current: str, event: HookEvent) -> str:
