@@ -21,7 +21,7 @@ monitor or flashing — only one process can hold the port.
 ```sh
 cd daemon && .venv/bin/python -m pytest -q
 ```
-- [x] green, 117 tests, no hardware involved *(2026-08-19)*
+- [x] green, 135 tests, no hardware involved *(2026-08-20)*
 
 ## 1. Device alone (no daemon)
 
@@ -48,6 +48,7 @@ pio device monitor -p /dev/cu.usbmodem1101 -b 115200
 - [x] captions stay legible on every state colour *(2026-08-18)*
 - [x] `pages > 1` draws one dot per page, current one filled with a ring *(2026-08-18)*
 - [ ] **`attn:[0,1]` turns the second dot amber** — implemented, never confirmed by eye
+- [ ] two pages both holding a blocked session → **both dots amber**
 - [ ] more than 12 pages caps the dot row rather than overflowing
 
 **Bad input** — device must stay alive and keep answering `ping`
@@ -96,12 +97,24 @@ curl -s -X POST "localhost:8787/claude?tty=/dev/ttys004&term=vscode" \
 
 Tap a tile.
 - [x] shows the session, its tool, and what the tool is doing *(2026-08-18)*
-- [ ] **leads with your last prompt, in large text** — implemented, never confirmed by eye
+- [x] leads with the session's last prompt, in large text *(2026-08-19)*
+- [x] a detail message over 256 bytes still arrives — the RX buffer is 1024 *(2026-08-19)*
 - [ ] a long command drops to small text rather than truncating
 - [ ] swipe backs out to the grid
 - [ ] tap on empty space backs out **only when nothing is pending**
 - [ ] **long-press a tile → that terminal comes to the front** — the VS Code
       raise works when called directly, but has never been driven from the device
+
+**Naming.** A session is named for its project root, not its cwd.
+- [x] tiles show the project name for sessions running in subdirectories *(2026-08-20)*
+- [ ] `cd` into a subdirectory mid-session → the tile does **not** rename itself
+- [ ] restart the daemon while a session is deep in a subdirectory → still the project name
+- [ ] two sessions in different projects with the same folder name → `parent/name`
+- [ ] two sessions in the **same** directory → `name#abc`, distinct
+
+**Oversized lines.** The device reports what it drops.
+- [ ] a line over 1024 bytes → device emits `rxdrop`, daemon logs it as an error
+      (this is the guard for the class of bug where a message vanishes silently)
 
 ## 4. Approvals
 
@@ -112,16 +125,43 @@ printf '{"session_id":"t1","hook_event_name":"PermissionRequest","cwd":"/tmp/dem
 ```
 - [x] the deck shows the command with DENY and ALLOW *(2026-08-18)*
 - [x] tap DENY → hook prints `"decision":"deny"` *(2026-08-18)*
-- [x] hold ALLOW ~1s → hook prints `"decision":"allow"` *(2026-08-18)*
+- [x] hold ALLOW ~1s → hook prints `"decision":"allow"` *(2026-08-18, 2026-08-20)*
 - [x] a **tap** on ALLOW does nothing — approval needs the hold *(2026-08-18)*
 - [ ] **DENIED / ALLOWED flashes on screen** before returning to the grid
 - [ ] a tap on empty space does **not** abandon a pending request
 - [x] nobody answers → escalates, hook prints nothing, terminal asks *(2026-08-18)*
 - [ ] **the wait is now 120s** — verified at the old 25s, not since
-- [ ] a command longer than 280 chars shows DENY only, and says why
-- [ ] denying a too-long command still works
 - [ ] daemon killed mid-request → hook exits, terminal prompt appears
 - [ ] device unplugged mid-request → same
+
+**Scrolling, and the read-before-approve rule.** Use a command of ~400 chars.
+- [x] a command taller than the screen scrolls on a vertical swipe *(2026-08-20)*
+- [x] a command that fits needs no scrolling and ALLOW works at once *(2026-08-20)*
+- [ ] before scrolling to the end, ALLOW is greyed and says **"read it first"**
+- [ ] holding a locked ALLOW does nothing
+- [ ] the corner shows progress, e.g. `9/12 swipe up`
+- [ ] reaching the last line turns ALLOW green, and the hold then works
+- [ ] swiping back up does **not** re-lock it — you have seen it
+- [ ] horizontal swipe still backs out; vertical only scrolls
+- [ ] a command long enough for the daemon to truncate (>456 chars) is
+      **deny-only**, and says so where ALLOW would be
+
+**The timeout chain enforces itself.**
+- [x] hook willing to wait 8s, daemon set to 120s → daemon answers in ~3s,
+      logging `holding 3s, not 120s` *(2026-08-19)*
+- [ ] `AGENTDECK_APPROVE_WAIT=10` → a request escalates after ~10s
+- [ ] the deck never shows buttons for a request whose caller has gone
+
+## 4b. Several sessions at once
+
+Seven sessions across two pages, with more than one blocked:
+- [x] seven concurrent sessions render across two pages *(2026-08-20)*
+- [ ] a page holding a blocked session shows an **amber dot**, both pages at once
+- [ ] resolving one approval leaves the other still pending and reachable
+- [ ] tapping a waiting tile opens **that** session's approval, not another's
+- [ ] **two approvals open at once** — the newest takes the screen. Known rough
+      edge: an important prompt can be pushed aside by a routine one, with
+      nothing saying so.
 
 ## 5. Real Claude Code sessions
 
