@@ -274,3 +274,28 @@ def test_disambiguation_is_per_page():
     t.apply(ev("b", "SessionStart", cwd="/x/two/other"))
     t.apply(ev("c", "SessionStart", cwd="/x/three/proj"))
     assert [s.label for s in t.view().slots] == ["proj", "other"]
+
+
+def test_a_session_keeps_the_name_it_started_with():
+    # The agent's cwd moves as it works; the tile must not rename itself.
+    t = SessionTable()
+    t.apply(ev("a", "SessionStart", cwd="/x/agentdeck"))
+    t.apply(ev("a", "PreToolUse", cwd="/x/agentdeck/firmware"))
+    t.apply(ev("a", "PreToolUse", cwd="/x/agentdeck/daemon"))
+    assert t.view().slots[0].label == "agentdeck"
+
+
+def test_the_latest_cwd_is_still_tracked_for_focus():
+    t = SessionTable()
+    t.apply(ev("a", "SessionStart", cwd="/x/agentdeck"))
+    t.apply(ev("a", "PreToolUse", cwd="/x/agentdeck/firmware"))
+    assert t.get("a").cwd == "/x/agentdeck/firmware"  # focus wants where it is now
+    assert t.get("a").label == "agentdeck"            # the name is where it began
+
+
+def test_a_session_first_seen_mid_flight_takes_the_name_it_has_then():
+    # Daemon restarted while a session was already running: the first cwd we
+    # ever see is the best identity available.
+    t = SessionTable()
+    t.apply(ev("a", "PreToolUse", cwd="/x/agentdeck/firmware"))
+    assert t.view().slots[0].label == "firmware"

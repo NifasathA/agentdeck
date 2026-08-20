@@ -196,7 +196,12 @@ class SessionTable:
         old_state = session.state
         new_state = next_state(session.state, event)
         new_reason = reason_for(event)
-        new_label = _label_for(event) or session.label
+        # A session is named for where it started, not where it happens to be.
+        # The agent's cwd moves as it works -- one `cd` into a subdirectory and
+        # the tile you had learned to recognise renames itself. `cwd` below
+        # still tracks the latest, because focusing a window wants the current
+        # location; only the name is pinned.
+        new_label = session.label or _label_for(event)
         changed = (
             new_state != session.state
             or new_reason != session.reason

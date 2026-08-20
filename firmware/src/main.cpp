@@ -56,7 +56,11 @@ static const char *FW_VERSION = "0.1.0";
 static const uint8_t MAX_BRIGHTNESS_PCT = 30;  // status light, not a lamp
 static const uint16_t DEBOUNCE_MS = 25;
 static const uint16_t LONG_PRESS_MS = 600;
-static const size_t RX_BUF_SIZE = 256;
+// Long enough for the largest message the daemon sends: a detail screen with a
+// prompt and a full command runs to ~500 bytes. This was 256, which silently
+// dropped detail messages the moment the prompt field was added -- taps looked
+// dead with nothing anywhere saying why.
+static const size_t RX_BUF_SIZE = 1024;
 
 // A full 240x240 fill is ~115KB over SPI, so redraw only when the colour
 // actually changes, and quantise the pulse so it changes a bounded number of
@@ -942,6 +946,15 @@ static void pollSerial() {
       continue;
     }
     if (rxLen >= RX_BUF_SIZE - 1) {
+      if (!rxOverflow) {
+        // Say so. A silently dropped line is indistinguishable from a daemon
+        // that never sent anything, which is exactly how the 256-byte limit
+        // hid itself.
+        JsonDocument doc;
+        doc["t"] = "rxdrop";
+        doc["max"] = (uint32_t)RX_BUF_SIZE;
+        sendLine(doc);
+      }
       rxOverflow = true;  // drop the whole oversized line
       continue;
     }

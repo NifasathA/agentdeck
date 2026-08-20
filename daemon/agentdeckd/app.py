@@ -247,6 +247,12 @@ class Deck:
                 session = self.table.get(self.detail_session) if self.detail_session else None
             if session is not None:
                 actions.focus_async(session.term, session.tty, session.cwd)
+        elif kind == "rxdrop":
+            log.error(
+                "device dropped an oversized line (limit %s bytes) -- a message "
+                "the daemon sent was too long and simply vanished",
+                message.get("max"),
+            )
         elif kind == "pong":
             log.debug("pong")
         else:
