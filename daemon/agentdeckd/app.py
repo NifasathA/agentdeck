@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import Body, FastAPI, Request, Response
 
-from . import actions, detail as detail_mod
+from . import actions, detail as detail_mod, project
 from .approvals import ALLOW, DENY, ESCALATE, ApprovalBroker
 from .sessions import SessionTable
 from .serial_link import SerialLink, open_serial_port
@@ -277,6 +277,9 @@ def _hook_event(
         event=name,
         source=payload.get("source") if isinstance(payload.get("source"), str) else None,
         cwd=payload.get("cwd") if isinstance(payload.get("cwd"), str) else None,
+        # Name the session for its project, not for whichever subdirectory the
+        # agent is in at the moment the daemon first hears about it.
+        label=project.project_label(payload.get("cwd")),
         tty=tty or None,
         term=term or None,
         tool=payload.get("tool_name") if isinstance(payload.get("tool_name"), str) else None,
