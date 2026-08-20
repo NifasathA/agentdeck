@@ -14,10 +14,12 @@ LINE_CHARS = 38
 BODY_LINES = 12
 BODY_CHARS = LINE_CHARS * BODY_LINES
 
-# A command longer than this cannot be read in full on the device, and
-# approving what you cannot read is exactly the failure this device must not
-# invent. Deny stays available -- denying something unread is always safe.
-MAX_APPROVE_CHARS = 280
+# The device scrolls, so "readable" now means "we send you all of it" rather
+# than "it fits on one screen". Past this the daemon truncates the body, and a
+# truncated command must never be approvable: approving what you cannot read is
+# exactly the failure this device must not invent. Deny stays available --
+# denying something unread is always safe.
+MAX_APPROVE_CHARS = BODY_CHARS
 
 
 def summarize_tool(tool_name: Optional[str], tool_input: Any) -> str:

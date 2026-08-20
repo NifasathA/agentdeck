@@ -73,9 +73,12 @@ When a session needs permission, the deck shows the project, the tool, and the
 command itself, with DENY and ALLOW. Your answer decides whether it runs.
 
 **Deny is a tap; allow needs a 600ms hold** -- the risk is not symmetric, and a
-stray touch must never approve anything. A command too long to read on the
-panel cannot be approved there at all; deny stays available, because denying
-something unread is always safe.
+stray touch must never approve anything.
+
+A command taller than the screen **scrolls**: swipe up through it, and ALLOW
+unlocks once its last line has been on screen. Until then the button is greyed
+out and says "read it first". A command so long the daemon had to truncate it
+is deny-only, since scrolling cannot reveal what was never sent.
 
 **Nothing here can approve on your behalf.** No daemon, no deck, no answer, a
 timeout, a garbled reply -- every one of those falls back to the ordinary

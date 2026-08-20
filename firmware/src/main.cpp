@@ -133,6 +133,18 @@ static char detailId[DETAIL_ID_MAX];
 static State detailState = ST_IDLE;
 static uint8_t detailActions = 0;  // 0 none, 1 deny only, 2 approve and deny
 
+// Body scrolling. You may only approve a command you have actually seen, so a
+// command taller than the screen unlocks ALLOW once you have scrolled to its
+// end -- which keeps the rule intact instead of trading it away for reach.
+static uint16_t bodyScroll = 0;
+static uint16_t bodyLines = 0;
+static uint16_t bodyVisible = 0;
+static bool bodySeenEnd = false;
+
+static bool bodyFullyRead() {
+  return bodyLines <= bodyVisible || bodySeenEnd;
+}
+
 // After a decision the screen returns to the grid, which on its own reads as
 // "nothing happened". Say what was decided, on the device, immediately.
 static const uint32_t CONFIRM_MS = 1400;
@@ -408,12 +420,17 @@ static void drawSelection(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t b
 
 // Word-wrapped body text. Long unbroken tokens (paths, URLs) are hard-split
 // rather than allowed to run off the edge.
+// Draws from line `skip`, stops at maxY, and always counts every line so the
+// caller knows how much is left below. Returns the y it reached; `total` gets
+// the full line count.
 static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY,
-                           uint8_t size, uint8_t cols, int16_t lineH) {
+                           uint8_t size, uint8_t cols, int16_t lineH,
+                           uint16_t skip = 0, uint16_t *total = nullptr) {
   gfx->setTextSize(size);
+  uint16_t index = 0;
   char line[BODY_COLS + 1];
   size_t len = 0;
-  for (const char *p = text; *p && y < maxY; p++) {
+  for (const char *p = text; *p; p++) {
     bool newline = (*p == '\n');
     if (!newline) {
       line[len++] = *p;
@@ -429,9 +446,12 @@ static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY,
       }
       char saved = line[cut];
       line[cut] = '\0';
-      gfx->setCursor(x, y);
-      gfx->print(line);
-      y += lineH;
+      if (index >= skip && y + lineH <= maxY) {
+        gfx->setCursor(x, y);
+        gfx->print(line);
+        y += lineH;
+      }
+      index++;
       line[cut] = saved;
       // Carry over anything we backed up past.
       size_t carry = len - cut;
@@ -440,6 +460,7 @@ static int16_t drawWrapped(const char *text, int16_t x, int16_t y, int16_t maxY,
       while (len && line[0] == ' ') { memmove(line, line + 1, --len); }
     }
   }
+  if (total) *total = index;
   return y;
 }
 
@@ -487,12 +508,25 @@ static void renderDetail() {
   // truncating matters: you have to be able to read the whole command to
   // approve it, and a half-shown command is the one thing this screen must
   // never present as approvable.
-  int16_t lines = (bodyBottom - y) / LINE_BIG;
-  bool fitsBig = (int16_t)strlen(detailBody) <= (int16_t)(COLS_BIG * lines);
-  if (fitsBig) {
-    drawWrapped(detailBody, 4, y, bodyBottom, 2, COLS_BIG, LINE_BIG);
-  } else {
-    drawWrapped(detailBody, 4, y, bodyBottom, 1, BODY_COLS, 10);
+  int16_t bigLines = (bodyBottom - y) / LINE_BIG;
+  bool fitsBig = (int16_t)strlen(detailBody) <= (int16_t)(COLS_BIG * bigLines);
+  uint8_t size = fitsBig ? 2 : 1;
+  uint8_t cols = fitsBig ? COLS_BIG : BODY_COLS;
+  int16_t lineH = fitsBig ? LINE_BIG : 10;
+
+  bodyVisible = (uint16_t)((bodyBottom - y) / lineH);
+  drawWrapped(detailBody, 4, y, bodyBottom, size, cols, lineH, bodyScroll, &bodyLines);
+  if (bodyScroll + bodyVisible >= bodyLines) bodySeenEnd = true;
+
+  // Say there is more, and how much: an unseen tail is the whole reason ALLOW
+  // stays locked, so it must not be something you have to guess at.
+  if (bodyLines > bodyVisible) {
+    gfx->setTextSize(1);
+    gfx->setTextColor(gfx->color565(255, 200, 90));
+    gfx->setCursor(SCREEN_W - 78, bodyBottom - 9);
+    uint16_t shown = bodyScroll + bodyVisible;
+    if (shown > bodyLines) shown = bodyLines;
+    gfx->printf("%u/%u swipe up", shown, bodyLines);
   }
 
   if (!detailActions) return;
@@ -506,7 +540,7 @@ static void renderDetail() {
   gfx->setCursor(denyX + bw / 2 - 24, by + bh / 2 - 8);
   gfx->print("DENY");
 
-  if (detailActions == 2) {
+  if (detailActions == 2 && bodyFullyRead()) {
     gfx->fillRect(approveX, by, bw, bh, gfx->color565(30, 120, 45));
     gfx->setTextColor(WHITE);
     gfx->setCursor(approveX + 6, by + bh / 2 - 12);
@@ -514,6 +548,16 @@ static void renderDetail() {
     gfx->setTextSize(1);
     gfx->setCursor(approveX + 6, by + bh - 12);
     gfx->print("hold 0.6s");
+  } else if (detailActions == 2) {
+    // Locked until the whole command has been on screen.
+    gfx->fillRect(approveX, by, bw, bh, gfx->color565(45, 55, 45));
+    gfx->setTextSize(2);
+    gfx->setTextColor(gfx->color565(120, 130, 120));
+    gfx->setCursor(approveX + 6, by + bh / 2 - 12);
+    gfx->print("ALLOW");
+    gfx->setTextSize(1);
+    gfx->setCursor(approveX + 4, by + bh - 12);
+    gfx->print("read it first");
   } else {
     // Too long to read here: approving what you cannot see is the one thing
     // this device must never make easy.
@@ -708,7 +752,19 @@ static uint8_t buttonAt(int16_t px, int16_t py) {
 
 static void detailTouchEnd(int16_t dx, int16_t dy, uint32_t dt) {
   if (abs(dx) >= SWIPE_MIN_DX && abs(dx) > abs(dy) && dt <= SWIPE_MAX_MS) {
-    sendBack();  // swipe anywhere to go back
+    sendBack();  // horizontal swipe to go back
+    return;
+  }
+  if (abs(dy) >= SWIPE_MIN_DX && abs(dy) > abs(dx) && dt <= SWIPE_MAX_MS) {
+    // Scroll by a page less one line, so a line of context carries over.
+    uint16_t step = bodyVisible > 1 ? bodyVisible - 1 : 1;
+    if (dy < 0) {  // swipe up: further down the command
+      uint16_t maxScroll = bodyLines > bodyVisible ? bodyLines - bodyVisible : 0;
+      bodyScroll = (bodyScroll + step > maxScroll) ? maxScroll : bodyScroll + step;
+    } else {
+      bodyScroll = (bodyScroll > step) ? bodyScroll - step : 0;
+    }
+    detailDirty = true;
     return;
   }
   if (dt > TAP_MAX_MS || abs(dx) > TAP_MAX_MOVE || abs(dy) > TAP_MAX_MOVE) return;
@@ -797,7 +853,11 @@ static void pollTouch() {
         if (detailShown) {
           // Approving needs a deliberate hold. Denying is a tap, because the
           // risk is not symmetric: a stray touch must never be able to allow.
-          if (buttonAt(touchStartX, touchStartY) == 2) sendDecision("allow");
+          if (buttonAt(touchStartX, touchStartY) == 2 && bodyFullyRead()) {
+            sendDecision("allow");
+          } else if (buttonAt(touchStartX, touchStartY) == 2) {
+            detailDirty = true;  // redraw so "read it first" answers the hold
+          }
         } else {
           int8_t tile = tileAt(touchStartX, touchStartY);
           if (tile >= 0) {
@@ -915,6 +975,8 @@ static void handleMessage(const JsonDocument &doc) {
     detailState = isKnownState(st) ? parseState(st) : ST_IDLE;
     const char *acts = doc["actions"] | "none";
     detailActions = !strcmp(acts, "both") ? 2 : (!strcmp(acts, "deny") ? 1 : 0);
+    bodyScroll = 0;
+    bodySeenEnd = false;
     detailShown = true;
     detailDirty = true;
   } else if (!strcmp(t, "whoami")) {

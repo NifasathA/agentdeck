@@ -72,9 +72,12 @@ after a swipe, so the daemon resolves key presses at the moment they arrive.
 | `actions` | `none` (read-only), `deny` (too long to read in full), or `both` |
 | `id`      | pending approval id, echoed back in `decision` |
 
-`actions:"deny"` is a safety position, not a limitation: a command too long to
-fit the screen cannot be read in full, and approving what you cannot read is
-the one thing this device must never make easy. Denying it stays available,
+`actions:"deny"` is a safety position, not a limitation. The body scrolls, so a
+command taller than the screen is still approvable -- ALLOW unlocks once its
+last line has been on screen, which keeps "you approve what you have read"
+intact instead of trading it away for reach. What stays deny-only is a command
+the daemon had to **truncate** to send: no amount of scrolling can show you the
+rest, so it cannot be approved here at all. Denying it remains available,
 because denying something unread is always safe.
 
 Any `view` message returns the device to the grid.
